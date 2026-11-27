@@ -1,0 +1,6 @@
+{
+  "name": "MATE PAGE | ميت بيج",
+  "description": "متجر MATE PAGE للكتب الإلكترونية المتخصصة في الشطرنج — ابدأ بكتاب فيشر يعلمك الشطرنج بنسخ رقمية مرخصة مع معاينة ألغاز تفاعلية.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
