@@ -6,6 +6,7 @@ import path from 'path';
 import {
   COVERS_DIR,
   PRIVATE_BOOKS_DIR,
+  PRIVATE_RECEIPTS_DIR,
   db,
   getStoreSettings,
   hydrateBook,
@@ -15,16 +16,13 @@ import {
 } from './server/db';
 import { sendOrderConfirmationEmail } from './server/mailer';
 import {
-  createHostedPaymentSession,
-  getPaymentGatewayStatus,
-  verifyMoyasarPayment,
-  verifyStripeSession,
-  verifyStripeWebhookSignature,
-} from './server/payments';
-import {
+  createRateLimiter,
+  detectSafeImageType,
+  detectSafeReceiptType,
   generateInvoiceNumber,
   generateSecureToken,
   hashPassword,
+  isBlockedPrivatePath,
   isValidEmail,
   resolveConfinedPath,
   safeTimingEqual,
@@ -41,6 +39,8 @@ import type {
   DownloadGrant,
   OrderItemRecord,
   OrderPublicStatus,
+  OrderStatus,
+  PaymentMethodInfo,
   StoreSettings,
 } from './src/types/store';
 import {
@@ -52,18 +52,21 @@ import {
 const PORT = Number(process.env.PORT || 3000);
 const app = express();
 
-// Trust proxy headers in Cloud Run / AI Studio iframe environment
 app.set('trust proxy', 1);
+app.disable('x-powered-by');
+app.use(express.json({ limit: '2mb' }));
 
-// Preserve raw body strictly for webhook signature verification
-app.use(
-  express.json({
-    limit: '2mb',
-    verify: (req, _res, buf) => {
-      (req as Request & { rawBody?: Buffer }).rawBody = buf;
-    },
-  })
-);
+// Global guard blocking direct access to private books, receipts, SQLite DB, server files, and dotfiles
+app.use((req, res, next) => {
+  if (isBlockedPrivatePath(req.path) || isBlockedPrivatePath(req.originalUrl.split('?')[0] || '')) {
+    res.status(403).json({ error: 'الوصول المباشر إلى هذا المسار محظور.' });
+    return;
+  }
+  next();
+});
+
+const authRateLimiter = createRateLimiter({ windowMs: 10 * 60 * 1000, maxRequests: 15 });
+const customerActionLimiter = createRateLimiter({ windowMs: 10 * 60 * 1000, maxRequests: 40 });
 
 function getAppBaseUrl(req: Request): string {
   if (process.env.APP_URL?.trim()) {
@@ -74,14 +77,30 @@ function getAppBaseUrl(req: Request): string {
   return `${proto}://${host}`;
 }
 
-function getStatusLabelAr(status: string): string {
+function getPaymentMethodInfo(): PaymentMethodInfo {
+  const emailConfigured = Boolean(
+    process.env.RESEND_API_KEY?.trim() ||
+      (process.env.SMTP_HOST?.trim() &&
+        process.env.SMTP_USER?.trim() &&
+        process.env.SMTP_PASS?.trim())
+  );
+  return {
+    provider: 'bank_transfer',
+    labelAr: 'تحويل بنكي يدوي مباشر',
+    emailConfigured,
+  };
+}
+
+function getStatusLabelAr(status: OrderStatus): string {
   switch (status) {
+    case 'awaiting_transfer':
+      return 'بانتظار التحويل';
+    case 'receipt_submitted':
+      return 'بانتظار مراجعة الإيصال من الإدارة';
     case 'paid':
-      return 'مدفوع ومؤكد — جاهز للتحميل';
-    case 'pending_payment':
-      return 'بانتظار تأكيد الدفع';
-    case 'failed':
-      return 'فشلت عملية الدفع';
+      return 'مؤكد ومدفوع — جاهز للتحميل';
+    case 'rejected':
+      return 'تم رفض الإيصال — يرجى إعادة الرفع';
     case 'refunded':
       return 'تم الاسترداد';
     default:
@@ -103,12 +122,15 @@ interface RawOrderRow {
   discount_currency: number;
   total_currency: number;
   coupon_code: string | null;
-  status: 'pending_payment' | 'paid' | 'failed' | 'refunded';
+  status: OrderStatus;
   payment_provider: string;
-  provider_session_id: string | null;
-  provider_payment_id: string | null;
-  payment_url: string | null;
-  payment_notice: string | null;
+  receipt_filename: string | null;
+  receipt_original_name: string | null;
+  receipt_mime_type: string | null;
+  receipt_uploaded_at: string | null;
+  receipt_note: string | null;
+  rejection_reason: string | null;
+  verification_reference: string | null;
   email_status: string;
   resend_count: number;
   created_at: string;
@@ -137,10 +159,14 @@ function getOrderItems(orderId: number): OrderItemRecord[] {
 }
 
 /**
- * Generates fresh signed download tokens strictly for verified PAID orders.
- * Never creates tokens for unpaid orders and never substitutes fake files.
+ * Generates fresh signed download tokens STRICTLY for Admin-approved PAID orders.
+ * Never creates tokens for awaiting_transfer, receipt_submitted, or rejected orders.
  */
-function issueDownloadGrantsForPaidOrder(order: RawOrderRow, revokePrevious = false): DownloadGrant[] {
+function issueDownloadGrantsForPaidOrder(
+  order: RawOrderRow,
+  revokePrevious = false,
+  enforceLookupTokenCap = false
+): DownloadGrant[] {
   if (order.status !== 'paid') {
     return [];
   }
@@ -152,6 +178,8 @@ function issueDownloadGrantsForPaidOrder(order: RawOrderRow, revokePrevious = fa
   const settings = getStoreSettings();
   const expiryHours = Math.max(1, Number(settings.downloadLinkExpiryHours || 72));
   const maxDownloads = Math.max(1, Number(settings.maxDownloadsPerToken || 5));
+  const maxResends = Math.max(1, Number(settings.maxResendsPerOrder || 3));
+  const maxOrderDownloadsPerFormat = maxDownloads * (maxResends + 1);
   const expiresAt = new Date(Date.now() + expiryHours * 3600 * 1000).toISOString();
 
   const items = getOrderItems(order.id);
@@ -160,6 +188,12 @@ function issueDownloadGrantsForPaidOrder(order: RawOrderRow, revokePrevious = fa
 
   const findFileStmt = db.prepare(
     'SELECT storage_filename FROM book_files WHERE book_id = ? AND format = ?'
+  );
+  const activeTokensCountStmt = db.prepare(
+    'SELECT COUNT(*) as count FROM download_tokens WHERE order_id = ? AND book_id = ? AND format = ? AND revoked = 0'
+  );
+  const totalDownloadsCountStmt = db.prepare(
+    'SELECT COUNT(*) as count FROM download_logs WHERE order_id = ? AND book_id = ? AND format = ?'
   );
   const insertTokenStmt = db.prepare(
     `INSERT INTO download_tokens (
@@ -186,6 +220,37 @@ function issueDownloadGrantsForPaidOrder(order: RawOrderRow, revokePrevious = fa
         continue;
       }
 
+      const usedTotal = (
+        totalDownloadsCountStmt.get(order.id, item.bookId, format) as { count: number }
+      ).count;
+      if (usedTotal >= maxOrderDownloadsPerFormat) {
+        grants.push({
+          format,
+          bookId: item.bookId,
+          bookTitle: item.bookTitle,
+          available: false,
+          reason: 'تم استنفاد الحد الأقصى الإجمالي لمرات التحميل لهذا الطلب.',
+        });
+        continue;
+      }
+
+      if (enforceLookupTokenCap) {
+        const activeCount = (
+          activeTokensCountStmt.get(order.id, item.bookId, format) as { count: number }
+        ).count;
+        if (activeCount >= maxResends + 2) {
+          grants.push({
+            format,
+            bookId: item.bookId,
+            bookTitle: item.bookTitle,
+            available: false,
+            reason:
+              'تم بلوغ الحد الأقصى لإصدار الروابط عبر الاستعلام. استخدم زر «إعادة إصدار وإرسال الرابط» لتجديد الصلاحية وإبطال الروابط السابقة.',
+          });
+          continue;
+        }
+      }
+
       const rawToken = generateSecureToken(32);
       const tokenHash = sha256Hex(rawToken);
       insertTokenStmt.run(
@@ -206,7 +271,7 @@ function issueDownloadGrantsForPaidOrder(order: RawOrderRow, revokePrevious = fa
         available: true,
         downloadUrl: `/api/downloads/${rawToken}`,
         expiresAt,
-        remainingDownloads: maxDownloads,
+        remainingDownloads: Math.min(maxDownloads, maxOrderDownloadsPerFormat - usedTotal),
       });
     }
   }
@@ -219,16 +284,7 @@ function buildPublicOrderStatus(
   freshGrants?: DownloadGrant[]
 ): OrderPublicStatus {
   const items = getOrderItems(order.id);
-  let downloads: DownloadGrant[] = [];
-
-  if (order.status === 'paid') {
-    if (freshGrants) {
-      downloads = freshGrants;
-    } else {
-      // Do not expose stored raw tokens (we only store hashes); issue fresh grants only during verified lookup/resend/confirmation
-      downloads = [];
-    }
-  }
+  const downloads: DownloadGrant[] = order.status === 'paid' && freshGrants ? freshGrants : [];
 
   return {
     invoiceNumber: order.invoice_number,
@@ -244,64 +300,17 @@ function buildPublicOrderStatus(
     discountSar: order.discount_sar,
     totalSar: order.total_sar,
     couponCode: order.coupon_code,
-    paymentProvider: order.payment_provider,
-    paymentUrl: order.status === 'pending_payment' ? order.payment_url : null,
-    paymentNotice: order.payment_notice,
+    paymentProvider: 'bank_transfer',
+    hasReceipt: Boolean(order.receipt_filename),
+    receiptUploadedAt: order.receipt_uploaded_at,
+    receiptNote: order.receipt_note,
+    rejectionReason: order.rejection_reason,
     emailStatus: order.email_status,
     createdAt: order.created_at,
     paidAt: order.paid_at,
     items,
     downloads,
   };
-}
-
-async function markOrderPaidAndNotify(
-  orderId: number,
-  providerPaymentId: string | null,
-  paymentProvider: string,
-  appUrl: string
-): Promise<{ order: RawOrderRow; grants: DownloadGrant[] }> {
-  const existing = db.prepare('SELECT * FROM orders WHERE id = ?').get(orderId) as
-    | RawOrderRow
-    | undefined;
-  if (!existing) {
-    throw new Error('Order not found');
-  }
-
-  if (existing.status !== 'paid') {
-    db.prepare(
-      `UPDATE orders
-       SET status = 'paid',
-           provider_payment_id = COALESCE(?, provider_payment_id),
-           payment_provider = ?,
-           payment_notice = NULL,
-           paid_at = datetime('now')
-       WHERE id = ?`
-    ).run(providerPaymentId, paymentProvider, orderId);
-
-    if (existing.coupon_code) {
-      db.prepare('UPDATE coupons SET uses_count = uses_count + 1 WHERE code = ?').run(
-        existing.coupon_code
-      );
-    }
-  }
-
-  const updated = db.prepare('SELECT * FROM orders WHERE id = ?').get(orderId) as RawOrderRow;
-  const grants = issueDownloadGrantsForPaidOrder(updated, false);
-  const settings = getStoreSettings();
-
-  const emailResult = await sendOrderConfirmationEmail({
-    to: updated.customer_email,
-    customerName: updated.customer_name,
-    invoiceNumber: updated.invoice_number,
-    totalFormatted: formatMoney(updated.total_sar, updated.currency, settings.currencies),
-    downloads: grants,
-    appUrl,
-  });
-
-  db.prepare('UPDATE orders SET email_status = ? WHERE id = ?').run(emailResult.status, orderId);
-  const finalOrder = db.prepare('SELECT * FROM orders WHERE id = ?').get(orderId) as RawOrderRow;
-  return { order: finalOrder, grants };
 }
 
 // ============================================================================
@@ -321,8 +330,7 @@ function getAdminAuthState() {
 }
 
 function createAdminSession(): string {
-  // Clean expired sessions
-  db.prepare("DELETE FROM admin_sessions WHERE expires_at <= datetime('now')").run();
+  db.prepare('DELETE FROM admin_sessions WHERE expires_at <= ?').run(new Date().toISOString());
   const rawToken = generateSecureToken(32);
   const tokenHash = sha256Hex(rawToken);
   const expiresAt = new Date(Date.now() + 12 * 3600 * 1000).toISOString();
@@ -340,7 +348,7 @@ function requireAdmin(req: Request, res: Response, next: NextFunction) {
     return;
   }
   const rawToken = auth.slice(7).trim();
-  if (!rawToken) {
+  if (!/^[a-f0-9]{64}$/i.test(rawToken)) {
     res.status(401).json({ error: 'رمز الجلسة غير صالح.' });
     return;
   }
@@ -350,6 +358,9 @@ function requireAdmin(req: Request, res: Response, next: NextFunction) {
     .get(tokenHash) as { token_hash: string; expires_at: string } | undefined;
 
   if (!session || new Date(session.expires_at).getTime() <= Date.now()) {
+    if (session) {
+      db.prepare('DELETE FROM admin_sessions WHERE token_hash = ?').run(tokenHash);
+    }
     res.status(401).json({ error: 'انتهت صلاحية جلسة الإدارة. يرجى تسجيل الدخول مجددًا.' });
     return;
   }
@@ -365,7 +376,7 @@ app.get('/api/storefront', (_req, res) => {
     books: listBooks(true, false),
     faqs: listFaqs(),
     settings: getStoreSettings(),
-    payment: getPaymentGatewayStatus(),
+    payment: getPaymentMethodInfo(),
   });
 });
 
@@ -430,9 +441,14 @@ app.post('/api/coupons/validate', (req, res) => {
 });
 
 // ============================================================================
-// ORDERS, REAL PAYMENT CHECKOUT & WEBHOOKS
+// MANUAL BANK TRANSFER ORDERS & RECEIPT UPLOAD
 // ============================================================================
-app.post('/api/orders', async (req, res) => {
+const receiptUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 8 * 1024 * 1024 },
+});
+
+app.post('/api/orders', (req, res) => {
   try {
     const customerName = String(req.body?.customerName || '').trim();
     const customerEmail = String(req.body?.customerEmail || '')
@@ -452,7 +468,7 @@ app.post('/api/orders', async (req, res) => {
       return;
     }
     if (!isValidEmail(customerEmail)) {
-      res.status(400).json({ error: 'يرجى إدخال بريد إلكتروني صحيح لاستلام الفاتورة وروابط التحميل.' });
+      res.status(400).json({ error: 'يرجى إدخال بريد إلكتروني صحيح لاستلام رقم الطلب وروابط التحميل.' });
       return;
     }
     if (rawItems.length === 0) {
@@ -460,7 +476,6 @@ app.post('/api/orders', async (req, res) => {
       return;
     }
 
-    // Look up authoritative book prices strictly from DB
     const bookStmt = db.prepare('SELECT id, title, price_sar, active FROM books WHERE id = ?');
     const resolvedItems: Array<{
       bookId: number;
@@ -493,7 +508,6 @@ app.post('/api/orders', async (req, res) => {
       });
     }
 
-    // Validate optional coupon server-side
     let appliedCoupon: {
       code: string;
       discountType: 'percent' | 'fixed_sar';
@@ -537,45 +551,17 @@ app.post('/api/orders', async (req, res) => {
     const subtotalCurrency = convertFromSar(totalsSar.subtotalSar, currency, settings.currencies);
     const discountCurrency = convertFromSar(totalsSar.discountSar, currency, settings.currencies);
     const totalCurrency = convertFromSar(totalsSar.totalSar, currency, settings.currencies);
-
     const invoiceNumber = generateInvoiceNumber();
-    const description =
-      resolvedItems.length === 1
-        ? `MATE PAGE — ${resolvedItems[0].bookTitle}`
-        : `MATE PAGE — طلب رقم ${invoiceNumber} (${resolvedItems.length} كتب)`;
 
-    let checkout;
-    try {
-      checkout = await createHostedPaymentSession({
-        invoiceNumber,
-        amountMajor: totalCurrency,
-        currency,
-        description,
-        customerEmail,
-        customerName,
-        appUrl: getAppBaseUrl(req),
-      });
-    } catch (gatewayErr) {
-      const message =
-        gatewayErr instanceof Error ? gatewayErr.message : 'تعذر الاتصال ببوابة الدفع حاليًا.';
-      checkout = {
-        provider: getPaymentGatewayStatus().provider,
-        configured: false,
-        sessionId: null,
-        paymentUrl: null,
-        noticeAr: `تم إنشاء الطلب (${invoiceNumber}) وحفظه بانتظار الدفع، لكن تعذر تهيئة جلسة بوابة الدفع حاليًا: ${message}`,
-      };
-    }
-
-    const insertOrder = db.transaction(() => {
+    const orderId = db.transaction(() => {
       const orderInfo = db
         .prepare(
           `INSERT INTO orders (
             invoice_number, customer_name, customer_email, customer_phone, currency,
             subtotal_sar, discount_sar, total_sar,
             subtotal_currency, discount_currency, total_currency,
-            coupon_code, status, payment_provider, provider_session_id, payment_url, payment_notice
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending_payment', ?, ?, ?, ?)`
+            coupon_code, status, payment_provider
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'awaiting_transfer', 'bank_transfer')`
         )
         .run(
           invoiceNumber,
@@ -589,21 +575,17 @@ app.post('/api/orders', async (req, res) => {
           subtotalCurrency,
           discountCurrency,
           totalCurrency,
-          appliedCoupon?.code ?? null,
-          checkout.provider,
-          checkout.sessionId,
-          checkout.paymentUrl,
-          checkout.noticeAr
+          appliedCoupon?.code ?? null
         );
 
-      const orderId = Number(orderInfo.lastInsertRowid);
+      const id = Number(orderInfo.lastInsertRowid);
       const itemStmt = db.prepare(
         `INSERT INTO order_items (order_id, book_id, book_title, quantity, unit_price_sar, line_total_sar)
          VALUES (?, ?, ?, ?, ?, ?)`
       );
       for (const item of resolvedItems) {
         itemStmt.run(
-          orderId,
+          id,
           item.bookId,
           item.bookTitle,
           item.quantity,
@@ -611,19 +593,118 @@ app.post('/api/orders', async (req, res) => {
           item.lineTotalSar
         );
       }
-      return orderId;
-    });
+      return id;
+    })();
 
-    const orderId = insertOrder();
     const orderRow = db.prepare('SELECT * FROM orders WHERE id = ?').get(orderId) as RawOrderRow;
-    res.status(201).json({ order: buildPublicOrderStatus(orderRow) });
+    res.status(201).json({
+      order: buildPublicOrderStatus(orderRow),
+      bankAccount: settings.bankAccount,
+    });
   } catch (error) {
     console.error('Order creation error:', error);
     res.status(500).json({ error: 'حدث خطأ أثناء إنشاء الطلب. يرجى المحاولة لاحقًا.' });
   }
 });
 
+/**
+ * Customer uploads bank transfer receipt image (JPG/PNG/WebP/PDF).
+ * IMPORTANT: Uploading a receipt NEVER marks the order as paid and NEVER unlocks downloads.
+ */
+app.post(
+  '/api/orders/:invoiceNumber/receipt',
+  receiptUpload.single('receipt'),
+  (req, res) => {
+    const rate = customerActionLimiter(`receipt:${req.ip || 'unknown'}`);
+    if (!rate.allowed) {
+      res.status(429).json({ error: 'تم تجاوز الحد المسموح للطلبات مؤقتًا. يرجى الانتظار قليلًا.' });
+      return;
+    }
+
+    const invoiceNumber = String(req.params.invoiceNumber || '')
+      .trim()
+      .toUpperCase();
+    const customerEmail = String(req.body?.customerEmail || '')
+      .trim()
+      .toLowerCase();
+    const receiptNote = String(req.body?.receiptNote || '').trim().slice(0, 300);
+
+    if (!invoiceNumber || !isValidEmail(customerEmail)) {
+      res.status(400).json({ error: 'يرجى التحقق من رقم الطلب والبريد الإلكتروني.' });
+      return;
+    }
+
+    const order = db
+      .prepare('SELECT * FROM orders WHERE UPPER(invoice_number) = ? AND LOWER(customer_email) = ?')
+      .get(invoiceNumber, customerEmail) as RawOrderRow | undefined;
+
+    if (!order) {
+      res.status(404).json({ error: 'لم يتم العثور على طلب مطابق لرقم الطلب والبريد الإلكتروني.' });
+      return;
+    }
+
+    if (order.status === 'paid' || order.status === 'refunded') {
+      res.status(400).json({ error: 'هذا الطلب مكتمل بالفعل ولا يحتاج إلى رفع إيصال جديد.' });
+      return;
+    }
+
+    const file = req.file;
+    if (!file || file.buffer.length < 12) {
+      res.status(400).json({ error: 'يرجى اختيار صورة إيصال التحويل (JPG أو PNG أو WebP أو PDF).' });
+      return;
+    }
+
+    const detected = detectSafeReceiptType(file.buffer);
+    if (!detected) {
+      res.status(400).json({
+        error: 'ملف الإيصال غير صالح أو غير آمن. يرجى رفع صورة JPG أو PNG أو WebP أو ملف PDF سليم وخالٍ من النصوص البرمجية.',
+      });
+      return;
+    }
+
+    const storageFilename = `receipt-${order.id}-${generateSecureToken(12)}${detected.ext}`;
+    const dest = resolveConfinedPath(PRIVATE_RECEIPTS_DIR, storageFilename);
+    if (!dest) {
+      res.status(400).json({ error: 'مسار حفظ غير صالح.' });
+      return;
+    }
+
+    fs.writeFileSync(dest, file.buffer);
+    if (order.receipt_filename) {
+      const oldPath = resolveConfinedPath(PRIVATE_RECEIPTS_DIR, order.receipt_filename);
+      if (oldPath && fs.existsSync(oldPath)) fs.unlinkSync(oldPath);
+    }
+
+    const originalName = path.basename(file.originalname || `receipt-${order.invoice_number}${detected.ext}`);
+
+    db.prepare(
+      `UPDATE orders
+       SET status = 'receipt_submitted',
+           receipt_filename = ?,
+           receipt_original_name = ?,
+           receipt_mime_type = ?,
+           receipt_uploaded_at = datetime('now'),
+           receipt_note = ?,
+           rejection_reason = NULL
+       WHERE id = ?`
+    ).run(storageFilename, originalName, detected.mime, receiptNote || null, order.id);
+
+    const updated = db.prepare('SELECT * FROM orders WHERE id = ?').get(order.id) as RawOrderRow;
+    res.json({
+      order: buildPublicOrderStatus(updated),
+      message:
+        'تم استلام صورة إيصال التحويل بنجاح. سيقوم مدير المتجر بالتحقق من وصول المبلغ إلى الحساب البنكي ثم اعتماد الطلب وإرسال رابط التحميل المؤقت.',
+    });
+  }
+);
+
 app.post('/api/orders/lookup', (req, res) => {
+  const rate = customerActionLimiter(`lookup:${req.ip || 'unknown'}`);
+  if (!rate.allowed) {
+    res.status(429).json({ error: 'تم تجاوز الحد المسموح للاستعلام مؤقتًا. يرجى الانتظار قليلًا.' });
+    return;
+  }
+
   const invoiceNumber = String(req.body?.invoiceNumber || '')
     .trim()
     .toUpperCase();
@@ -632,7 +713,7 @@ app.post('/api/orders/lookup', (req, res) => {
     .toLowerCase();
 
   if (!invoiceNumber || !isValidEmail(customerEmail)) {
-    res.status(400).json({ error: 'يرجى إدخال رقم الفاتورة والبريد الإلكتروني المستخدم في الطلب.' });
+    res.status(400).json({ error: 'يرجى إدخال رقم الطلب والبريد الإلكتروني المستخدم في الطلب.' });
     return;
   }
 
@@ -641,78 +722,27 @@ app.post('/api/orders/lookup', (req, res) => {
     .get(invoiceNumber, customerEmail) as RawOrderRow | undefined;
 
   if (!order) {
-    res.status(404).json({ error: 'لم يتم العثور على طلب مطابق لرقم الفاتورة والبريد الإلكتروني.' });
+    res.status(404).json({ error: 'لم يتم العثور على طلب مطابق لرقم الطلب والبريد الإلكتروني.' });
     return;
   }
 
-  const grants = order.status === 'paid' ? issueDownloadGrantsForPaidOrder(order, false) : [];
-  res.json({ order: buildPublicOrderStatus(order, grants) });
-});
-
-app.post('/api/orders/:invoiceNumber/verify', async (req, res) => {
-  try {
-    const invoiceNumber = String(req.params.invoiceNumber || '')
-      .trim()
-      .toUpperCase();
-    const paymentId = String(req.body?.paymentId || '').trim();
-    const sessionId = String(req.body?.sessionId || '').trim();
-
-    const order = db
-      .prepare('SELECT * FROM orders WHERE UPPER(invoice_number) = ?')
-      .get(invoiceNumber) as RawOrderRow | undefined;
-
-    if (!order) {
-      res.status(404).json({ error: 'الفاتورة غير موجودة.' });
-      return;
-    }
-
-    if (order.status === 'paid') {
-      const grants = issueDownloadGrantsForPaidOrder(order, false);
-      res.json({ verified: true, order: buildPublicOrderStatus(order, grants) });
-      return;
-    }
-
-    if (order.payment_provider === 'moyasar' && paymentId) {
-      const result = await verifyMoyasarPayment(paymentId);
-      if (result.verifiedPaid && result.invoiceNumber?.toUpperCase() === invoiceNumber) {
-        const { order: paidOrder, grants } = await markOrderPaidAndNotify(
-          order.id,
-          paymentId,
-          'moyasar',
-          getAppBaseUrl(req)
-        );
-        res.json({ verified: true, order: buildPublicOrderStatus(paidOrder, grants) });
-        return;
-      }
-    }
-
-    if (order.payment_provider === 'stripe' && (sessionId || order.provider_session_id)) {
-      const result = await verifyStripeSession(sessionId || order.provider_session_id || '');
-      if (result.verifiedPaid && result.invoiceNumber?.toUpperCase() === invoiceNumber) {
-        const { order: paidOrder, grants } = await markOrderPaidAndNotify(
-          order.id,
-          result.paymentIntentId || sessionId || order.provider_session_id,
-          'stripe',
-          getAppBaseUrl(req)
-        );
-        res.json({ verified: true, order: buildPublicOrderStatus(paidOrder, grants) });
-        return;
-      }
-    }
-
-    res.json({
-      verified: false,
-      order: buildPublicOrderStatus(order),
-      message: 'لم يصل تأكيد الدفع من مزود الدفع بعد.',
-    });
-  } catch (error) {
-    console.error('Order verification error:', error);
-    res.status(500).json({ error: 'تعذر التحقق من حالة الدفع حاليًا.' });
-  }
+  // Strictly only mint download grants when Admin has approved and marked order as PAID,
+  // with active-token cap to prevent bypassing maxDownloadsPerToken via repeated lookups.
+  const grants = order.status === 'paid' ? issueDownloadGrantsForPaidOrder(order, false, true) : [];
+  res.json({
+    order: buildPublicOrderStatus(order, grants),
+    bankAccount: getStoreSettings().bankAccount,
+  });
 });
 
 app.post('/api/orders/resend-link', async (req, res) => {
   try {
+    const rate = customerActionLimiter(`resend:${req.ip || 'unknown'}`);
+    if (!rate.allowed) {
+      res.status(429).json({ error: 'تم تجاوز الحد المسموح للطلبات مؤقتًا. يرجى الانتظار قليلًا.' });
+      return;
+    }
+
     const invoiceNumber = String(req.body?.invoiceNumber || '')
       .trim()
       .toUpperCase();
@@ -721,7 +751,7 @@ app.post('/api/orders/resend-link', async (req, res) => {
       .toLowerCase();
 
     if (!invoiceNumber || !isValidEmail(customerEmail)) {
-      res.status(400).json({ error: 'يرجى إدخال رقم الفاتورة والبريد الإلكتروني.' });
+      res.status(400).json({ error: 'يرجى إدخال رقم الطلب والبريد الإلكتروني.' });
       return;
     }
 
@@ -734,7 +764,9 @@ app.post('/api/orders/resend-link', async (req, res) => {
       return;
     }
     if (order.status !== 'paid') {
-      res.status(400).json({ error: 'لا يمكن إصدار روابط تحميل قبل تأكيد الدفع.' });
+      res.status(403).json({
+        error: 'لا يمكن إصدار رابط تحميل قبل مراجعة الإيصال واعتماد وصول المبلغ من إدارة المتجر.',
+      });
       return;
     }
 
@@ -766,97 +798,11 @@ app.post('/api/orders/resend-link', async (req, res) => {
       emailSent: emailResult.sent,
       message: emailResult.sent
         ? 'تم إصدار روابط تحميل مؤقتة جديدة وإرسالها إلى بريدك الإلكتروني.'
-        : 'تم إصدار روابط تحميل مؤقتة جديدة (خدمة البريد غير مُعدّة في الخادم بعد، يمكنك التحميل مباشرة من هنا).',
+        : 'تم إصدار روابط تحميل مؤقتة جديدة ويمكنك التحميل مباشرة أدناه.',
     });
   } catch (error) {
     console.error('Resend link error:', error);
     res.status(500).json({ error: 'تعذر إعادة إرسال رابط التحميل حاليًا.' });
-  }
-});
-
-// Moyasar Webhook endpoint — strictly verifies webhook secret + Moyasar server API
-app.post('/api/webhooks/moyasar', async (req, res) => {
-  try {
-    const webhookSecret = process.env.MOYASAR_WEBHOOK_SECRET?.trim();
-    const providedToken = String(req.body?.secret_token || req.headers['x-moyasar-secret'] || '');
-
-    if (!webhookSecret || !providedToken || !safeTimingEqual(webhookSecret, providedToken)) {
-      res.status(401).json({ error: 'Invalid Moyasar webhook signature.' });
-      return;
-    }
-
-    const paymentId = String(req.body?.data?.id || '');
-    const verification = await verifyMoyasarPayment(paymentId);
-    if (!verification.verifiedPaid || !verification.invoiceNumber) {
-      res.status(200).json({ received: true, paid: false });
-      return;
-    }
-
-    const order = db
-      .prepare('SELECT * FROM orders WHERE UPPER(invoice_number) = ?')
-      .get(verification.invoiceNumber.toUpperCase()) as RawOrderRow | undefined;
-
-    if (order && order.status !== 'paid') {
-      await markOrderPaidAndNotify(order.id, paymentId, 'moyasar', getAppBaseUrl(req));
-    }
-
-    res.status(200).json({ received: true, paid: true });
-  } catch (error) {
-    console.error('Moyasar webhook error:', error);
-    res.status(500).json({ error: 'Webhook processing error' });
-  }
-});
-
-// Stripe Webhook endpoint — verifies HMAC-SHA256 signature on raw body
-app.post('/api/webhooks/stripe', async (req, res) => {
-  try {
-    const rawBody = (req as Request & { rawBody?: Buffer }).rawBody;
-    const signature = req.headers['stripe-signature'] as string | undefined;
-    const webhookSecret = process.env.STRIPE_WEBHOOK_SECRET;
-
-    if (!rawBody || !verifyStripeWebhookSignature(rawBody, signature, webhookSecret)) {
-      res.status(400).json({ error: 'Invalid Stripe webhook signature.' });
-      return;
-    }
-
-    const event = req.body as {
-      type?: string;
-      data?: {
-        object?: {
-          id?: string;
-          payment_status?: string;
-          payment_intent?: string;
-          client_reference_id?: string;
-          metadata?: { invoice_number?: string };
-        };
-      };
-    };
-
-    if (
-      event.type === 'checkout.session.completed' &&
-      event.data?.object?.payment_status === 'paid'
-    ) {
-      const invoiceNumber =
-        event.data.object.metadata?.invoice_number || event.data.object.client_reference_id;
-      if (invoiceNumber) {
-        const order = db
-          .prepare('SELECT * FROM orders WHERE UPPER(invoice_number) = ?')
-          .get(invoiceNumber.toUpperCase()) as RawOrderRow | undefined;
-        if (order && order.status !== 'paid') {
-          await markOrderPaidAndNotify(
-            order.id,
-            event.data.object.payment_intent || event.data.object.id || null,
-            'stripe',
-            getAppBaseUrl(req)
-          );
-        }
-      }
-    }
-
-    res.status(200).json({ received: true });
-  } catch (error) {
-    console.error('Stripe webhook error:', error);
-    res.status(500).json({ error: 'Webhook processing error' });
   }
 });
 
@@ -909,7 +855,7 @@ app.get('/api/downloads/:token', (req, res) => {
     return;
   }
   if (tokenRow.order_status !== 'paid') {
-    res.status(403).json({ error: 'لا يُسمح بالتحميل قبل تأكيد دفع الطلب.' });
+    res.status(403).json({ error: 'لا يُسمح بالتحميل قبل اعتماد وصول التحويل البنكي.' });
     return;
   }
   if (new Date(tokenRow.expires_at).getTime() <= Date.now()) {
@@ -918,6 +864,19 @@ app.get('/api/downloads/:token', (req, res) => {
   }
   if (tokenRow.download_count >= tokenRow.max_downloads) {
     res.status(429).json({ error: 'تم استنفاد الحد الأقصى لمرات التحميل لهذا الرابط.' });
+    return;
+  }
+  const settings = getStoreSettings();
+  const maxOrderDownloadsPerFormat =
+    Math.max(1, Number(settings.maxDownloadsPerToken || 5)) *
+    (Math.max(1, Number(settings.maxResendsPerOrder || 3)) + 1);
+  const totalOrderDownloads = (
+    db
+      .prepare('SELECT COUNT(*) as count FROM download_logs WHERE order_id = ? AND book_id = ? AND format = ?')
+      .get(tokenRow.order_id, tokenRow.book_id, tokenRow.format) as { count: number }
+  ).count;
+  if (totalOrderDownloads >= maxOrderDownloadsPerFormat) {
+    res.status(429).json({ error: 'تم استنفاد الحد الأقصى الإجمالي لمرات التحميل لهذا الطلب.' });
     return;
   }
   if (!tokenRow.storage_filename) {
@@ -931,7 +890,6 @@ app.get('/api/downloads/:token', (req, res) => {
     return;
   }
 
-  // Record atomic download count & audit log
   db.transaction(() => {
     db.prepare('UPDATE download_tokens SET download_count = download_count + 1 WHERE id = ?').run(
       tokenRow.id
@@ -969,6 +927,11 @@ app.get('/api/admin/auth/status', (_req, res) => {
 });
 
 app.post('/api/admin/auth/claim', (req, res) => {
+  const rate = authRateLimiter(`claim:${req.ip || 'unknown'}`);
+  if (!rate.allowed) {
+    res.status(429).json({ error: 'تم تجاوز عدد المحاولات المسموحة مؤقتًا. يرجى الانتظار قليلًا.' });
+    return;
+  }
   const state = getAdminAuthState();
   if (!state.canClaim) {
     res.status(403).json({ error: 'تم إعداد كلمة مرور الإدارة مسبقًا.' });
@@ -993,6 +956,11 @@ app.post('/api/admin/auth/claim', (req, res) => {
 });
 
 app.post('/api/admin/auth/login', (req, res) => {
+  const rate = authRateLimiter(`login:${req.ip || 'unknown'}`);
+  if (!rate.allowed) {
+    res.status(429).json({ error: 'تم تجاوز عدد محاولات تسجيل الدخول مؤقتًا. يرجى المحاولة بعد دقائق.' });
+    return;
+  }
   const password = String(req.body?.password || '');
   if (!password) {
     res.status(400).json({ error: 'يرجى إدخال كلمة مرور الإدارة.' });
@@ -1047,7 +1015,7 @@ app.get('/api/admin/dashboard', requireAdmin, (_req, res) => {
   const books = listBooks(false, true);
   const faqs = listFaqs();
   const settings = getStoreSettings();
-  const payment = getPaymentGatewayStatus();
+  const payment = getPaymentMethodInfo();
 
   const orderRows = db.prepare('SELECT * FROM orders ORDER BY id DESC LIMIT 200').all() as RawOrderRow[];
   const dlCountStmt = db.prepare('SELECT COUNT(*) as count FROM download_logs WHERE order_id = ?');
@@ -1058,7 +1026,9 @@ app.get('/api/admin/dashboard', requireAdmin, (_req, res) => {
       ...buildPublicOrderStatus(o),
       id: o.id,
       customerPhone: o.customer_phone,
-      providerPaymentId: o.provider_payment_id,
+      receiptOriginalName: o.receipt_original_name,
+      receiptMimeType: o.receipt_mime_type,
+      verificationReference: o.verification_reference,
       resendCount: o.resend_count,
       downloadEventsCount: dl.count,
     };
@@ -1122,8 +1092,14 @@ app.get('/api/admin/dashboard', requireAdmin, (_req, res) => {
   const revRow = db
     .prepare("SELECT COALESCE(SUM(total_sar), 0) as total, COUNT(*) as count FROM orders WHERE status = 'paid'")
     .get() as { total: number; count: number };
-  const pendingRow = db
-    .prepare("SELECT COUNT(*) as count FROM orders WHERE status = 'pending_payment'")
+  const awaitingRow = db
+    .prepare("SELECT COUNT(*) as count FROM orders WHERE status = 'awaiting_transfer'")
+    .get() as { count: number };
+  const reviewRow = db
+    .prepare("SELECT COUNT(*) as count FROM orders WHERE status = 'receipt_submitted'")
+    .get() as { count: number };
+  const rejectedRow = db
+    .prepare("SELECT COUNT(*) as count FROM orders WHERE status = 'rejected'")
     .get() as { count: number };
   const dlTotalRow = db.prepare('SELECT COUNT(*) as count FROM download_logs').get() as {
     count: number;
@@ -1135,7 +1111,9 @@ app.get('/api/admin/dashboard', requireAdmin, (_req, res) => {
   const analytics: AdminAnalytics = {
     totalRevenueSar: Math.round(revRow.total * 100) / 100,
     paidOrdersCount: revRow.count,
-    pendingOrdersCount: pendingRow.count,
+    awaitingTransferCount: awaitingRow.count,
+    pendingReviewCount: reviewRow.count,
+    rejectedOrdersCount: rejectedRow.count,
     totalDownloads: dlTotalRow.count,
     activeBooksCount: books.filter((b) => b.active).length,
     totalCustomers: customersRow.count,
@@ -1153,6 +1131,173 @@ app.get('/api/admin/dashboard', requireAdmin, (_req, res) => {
   });
 });
 
+// Admin-only Receipt Preview / Download from Private Storage
+app.get('/api/admin/orders/:id/receipt', requireAdmin, (req, res) => {
+  const id = Number(req.params.id);
+  const order = db
+    .prepare('SELECT receipt_filename, receipt_mime_type, receipt_original_name FROM orders WHERE id = ?')
+    .get(id) as
+    | {
+        receipt_filename: string | null;
+        receipt_mime_type: string | null;
+        receipt_original_name: string | null;
+      }
+    | undefined;
+
+  if (!order || !order.receipt_filename) {
+    res.status(404).json({ error: 'لا يوجد إيصال مرفوع لهذا الطلب.' });
+    return;
+  }
+
+  const confined = resolveConfinedPath(PRIVATE_RECEIPTS_DIR, order.receipt_filename);
+  if (!confined || !fs.existsSync(confined)) {
+    res.status(404).json({ error: 'ملف الإيصال غير موجود على الخادم.' });
+    return;
+  }
+
+  res.setHeader('Content-Type', order.receipt_mime_type || 'application/octet-stream');
+  res.setHeader('Content-Disposition', 'inline');
+  res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox");
+  res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
+  res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+  res.setHeader('Cache-Control', 'no-store, private');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.sendFile(confined);
+});
+
+// Admin Approves Bank Transfer AFTER verifying funds actually arrived in bank account
+app.post('/api/admin/orders/:id/approve-transfer', requireAdmin, async (req, res) => {
+  try {
+    const id = Number(req.params.id);
+    const verificationReference = String(req.body?.verificationReference || '').trim().slice(0, 160);
+    const existing = db.prepare('SELECT * FROM orders WHERE id = ?').get(id) as
+      | RawOrderRow
+      | undefined;
+
+    if (!existing) {
+      res.status(404).json({ error: 'الطلب غير موجود.' });
+      return;
+    }
+
+    if (existing.status !== 'paid') {
+      db.prepare(
+        `UPDATE orders
+         SET status = 'paid',
+             verification_reference = ?,
+             rejection_reason = NULL,
+             paid_at = datetime('now')
+         WHERE id = ?`
+      ).run(verificationReference || 'تم التحقق من وصول الحوالة البنكية', id);
+
+      if (existing.coupon_code) {
+        db.prepare('UPDATE coupons SET uses_count = uses_count + 1 WHERE code = ?').run(
+          existing.coupon_code
+        );
+      }
+    }
+
+    const updated = db.prepare('SELECT * FROM orders WHERE id = ?').get(id) as RawOrderRow;
+    const grants = issueDownloadGrantsForPaidOrder(updated, false);
+    const settings = getStoreSettings();
+
+    const emailResult = await sendOrderConfirmationEmail({
+      to: updated.customer_email,
+      customerName: updated.customer_name,
+      invoiceNumber: updated.invoice_number,
+      totalFormatted: formatMoney(updated.total_sar, updated.currency, settings.currencies),
+      downloads: grants,
+      appUrl: getAppBaseUrl(req),
+    });
+
+    db.prepare('UPDATE orders SET email_status = ? WHERE id = ?').run(emailResult.status, id);
+    const finalOrder = db.prepare('SELECT * FROM orders WHERE id = ?').get(id) as RawOrderRow;
+
+    res.json({
+      order: buildPublicOrderStatus(finalOrder, grants),
+      emailSent: emailResult.sent,
+      message: emailResult.sent
+        ? 'تم اعتماد التحويل البنكي وإرسال رابط التحميل المؤقت إلى بريد العميل.'
+        : 'تم اعتماد التحويل البنكي وتفعيل رابط التحميل المؤقت للعميل في صفحة تتبع الطلب.',
+    });
+  } catch (error) {
+    console.error('Approve transfer error:', error);
+    res.status(500).json({ error: 'تعذر اعتماد التحويل لهذا الطلب.' });
+  }
+});
+
+// Admin Rejects Bank Transfer Receipt (never unlocks download)
+app.post('/api/admin/orders/:id/reject-transfer', requireAdmin, (req, res) => {
+  const id = Number(req.params.id);
+  const rejectionReason = String(req.body?.rejectionReason || '').trim().slice(0, 300);
+
+  if (rejectionReason.length < 3) {
+    res.status(400).json({ error: 'يرجى كتابة سبب الرفض بوضوح ليتمكن العميل من تصحيح التحويل أو إعادة رفع الإيصال.' });
+    return;
+  }
+
+  const existing = db.prepare('SELECT id, status FROM orders WHERE id = ?').get(id) as
+    | { id: number; status: OrderStatus }
+    | undefined;
+  if (!existing) {
+    res.status(404).json({ error: 'الطلب غير موجود.' });
+    return;
+  }
+  if (existing.status === 'paid') {
+    res.status(400).json({ error: 'لا يمكن رفض طلب تم اعتماده كمدفوع مسبقًا.' });
+    return;
+  }
+
+  db.transaction(() => {
+    db.prepare('UPDATE download_tokens SET revoked = 1 WHERE order_id = ?').run(id);
+    db.prepare(
+      `UPDATE orders
+       SET status = 'rejected',
+           rejection_reason = ?
+       WHERE id = ?`
+    ).run(rejectionReason, id);
+  })();
+
+  const updated = db.prepare('SELECT * FROM orders WHERE id = ?').get(id) as RawOrderRow;
+  res.json({
+    order: buildPublicOrderStatus(updated),
+    message: 'تم رفض الإيصال وإشعار العميل بسبب الرفض في صفحة تتبع الطلب.',
+  });
+});
+
+app.post('/api/admin/orders/:id/reissue-tokens', requireAdmin, async (req, res) => {
+  try {
+    const id = Number(req.params.id);
+    const order = db.prepare('SELECT * FROM orders WHERE id = ?').get(id) as
+      | RawOrderRow
+      | undefined;
+    if (!order || order.status !== 'paid') {
+      res.status(400).json({ error: 'الطلب غير موجود أو لم يُعتمد دفعه بعد.' });
+      return;
+    }
+    const grants = issueDownloadGrantsForPaidOrder(order, true);
+    const settings = getStoreSettings();
+    const emailResult = await sendOrderConfirmationEmail({
+      to: order.customer_email,
+      customerName: order.customer_name,
+      invoiceNumber: order.invoice_number,
+      totalFormatted: formatMoney(order.total_sar, order.currency, settings.currencies),
+      downloads: grants,
+      appUrl: getAppBaseUrl(req),
+    });
+    db.prepare('UPDATE orders SET email_status = ? WHERE id = ?').run(emailResult.status, id);
+    const updated = db.prepare('SELECT * FROM orders WHERE id = ?').get(id) as RawOrderRow;
+    res.json({ order: buildPublicOrderStatus(updated, grants), emailSent: emailResult.sent });
+  } catch {
+    res.status(500).json({ error: 'تعذر إعادة إصدار الروابط.' });
+  }
+});
+
+app.post('/api/admin/orders/:id/revoke-tokens', requireAdmin, (req, res) => {
+  const id = Number(req.params.id);
+  db.prepare('UPDATE download_tokens SET revoked = 1 WHERE order_id = ?').run(id);
+  res.json({ ok: true });
+});
+
 // Book CRUD
 app.post('/api/admin/books', requireAdmin, (req, res) => {
   const title = String(req.body?.title || '').trim();
@@ -1167,7 +1312,7 @@ app.post('/api/admin/books', requireAdmin, (req, res) => {
       : Number(req.body?.compareAtPriceSar);
   const pagesCount = Math.max(1, Math.floor(Number(req.body?.pagesCount || 200)));
   const language = String(req.body?.language || 'العربية').trim();
-  const edition = String(req.body?.edition || 'إصدار رقمي · PDF & EPUB').trim();
+  const edition = String(req.body?.edition || 'الإصدار الرقمي الفاخر').trim();
   const featured = req.body?.featured ? 1 : 0;
   const active = req.body?.active === false ? 0 : 1;
   const features = Array.isArray(req.body?.features) ? req.body.features : [];
@@ -1294,7 +1439,6 @@ app.delete('/api/admin/books/:id', requireAdmin, (req, res) => {
     .prepare('SELECT COUNT(*) as count FROM order_items WHERE book_id = ?')
     .get(id) as { count: number };
   if (usedInOrders.count > 0) {
-    // Soft-deactivate if linked to historical orders to preserve accounting integrity
     db.prepare("UPDATE books SET active = 0, featured = 0, updated_at = datetime('now') WHERE id = ?").run(id);
     res.json({ archived: true, message: 'تمت أرشفة الكتاب لإبقاء سجل الطلبات السابقة سليمًا.' });
     return;
@@ -1316,7 +1460,6 @@ app.delete('/api/admin/books/:id', requireAdmin, (req, res) => {
   res.json({ deleted: true });
 });
 
-// Upload Book Cover Image
 app.post('/api/admin/books/:id/cover', requireAdmin, coverUpload.single('cover'), (req, res) => {
   const id = Number(req.params.id);
   const book = db.prepare('SELECT id, cover_filename FROM books WHERE id = ?').get(id) as
@@ -1332,18 +1475,13 @@ app.post('/api/admin/books/:id/cover', requireAdmin, coverUpload.single('cover')
     return;
   }
 
-  const allowedMimes: Record<string, string> = {
-    'image/jpeg': '.jpg',
-    'image/png': '.png',
-    'image/webp': '.webp',
-  };
-  const ext = allowedMimes[file.mimetype];
-  if (!ext) {
-    res.status(400).json({ error: 'صيغة الغلاف يجب أن تكون JPG أو PNG أو WebP.' });
+  const detected = detectSafeImageType(file.buffer);
+  if (!detected) {
+    res.status(400).json({ error: 'صورة الغلاف غير صالحة. يجب رفع ملف JPG أو PNG أو WebP حقيقي.' });
     return;
   }
 
-  const newFilename = `cover-${id}-${generateSecureToken(8)}${ext}`;
+  const newFilename = `cover-${id}-${generateSecureToken(8)}${detected.ext}`;
   const dest = resolveConfinedPath(COVERS_DIR, newFilename);
   if (!dest) {
     res.status(400).json({ error: 'اسم ملف غير صالح.' });
@@ -1364,7 +1502,6 @@ app.post('/api/admin/books/:id/cover', requireAdmin, coverUpload.single('cover')
   res.json({ book: hydrateBook(updated, true) });
 });
 
-// Upload Licensed PDF / EPUB File to Private Storage
 app.post(
   '/api/admin/books/:id/files/:format',
   requireAdmin,
@@ -1389,7 +1526,6 @@ app.post(
       return;
     }
 
-    // Verify genuine magic bytes (never allow disguised executables or plain text pretending to be PDF/EPUB)
     if (format === 'pdf') {
       const header = file.buffer.subarray(0, 5).toString('ascii');
       if (header !== '%PDF-') {
@@ -1397,7 +1533,6 @@ app.post(
         return;
       }
     } else if (format === 'epub') {
-      // EPUB is a ZIP container starting with PK\x03\x04
       if (file.buffer[0] !== 0x50 || file.buffer[1] !== 0x4b) {
         res.status(400).json({ error: 'الملف المرفوع ليس ملف EPUB حقيقيًا.' });
         return;
@@ -1459,63 +1594,6 @@ app.delete('/api/admin/books/:id/files/:format', requireAdmin, (req, res) => {
   }
   const updated = db.prepare('SELECT * FROM books WHERE id = ?').get(id) as never;
   res.json({ book: hydrateBook(updated, true) });
-});
-
-// Admin Order Management (verified settlement reconciliation & token controls)
-app.post('/api/admin/orders/:id/confirm-verified-payment', requireAdmin, async (req, res) => {
-  try {
-    const id = Number(req.params.id);
-    const reference = String(req.body?.paymentReference || '').trim();
-    if (reference.length < 3) {
-      res.status(400).json({ error: 'يرجى إدخال مرجع التسوية البنكية أو رقم عملية بوابة الدفع المؤكدة.' });
-      return;
-    }
-
-    const { order, grants } = await markOrderPaidAndNotify(
-      id,
-      `ADMIN-VERIFIED:${reference}`,
-      'admin_verified_settlement',
-      getAppBaseUrl(req)
-    );
-    res.json({ order: buildPublicOrderStatus(order, grants) });
-  } catch (error) {
-    console.error('Admin confirm payment error:', error);
-    res.status(500).json({ error: 'تعذر تأكيد التسوية لهذا الطلب.' });
-  }
-});
-
-app.post('/api/admin/orders/:id/reissue-tokens', requireAdmin, async (req, res) => {
-  try {
-    const id = Number(req.params.id);
-    const order = db.prepare('SELECT * FROM orders WHERE id = ?').get(id) as
-      | RawOrderRow
-      | undefined;
-    if (!order || order.status !== 'paid') {
-      res.status(400).json({ error: 'الطلب غير موجود أو لم يُؤكّد دفعه بعد.' });
-      return;
-    }
-    const grants = issueDownloadGrantsForPaidOrder(order, true);
-    const settings = getStoreSettings();
-    const emailResult = await sendOrderConfirmationEmail({
-      to: order.customer_email,
-      customerName: order.customer_name,
-      invoiceNumber: order.invoice_number,
-      totalFormatted: formatMoney(order.total_sar, order.currency, settings.currencies),
-      downloads: grants,
-      appUrl: getAppBaseUrl(req),
-    });
-    db.prepare('UPDATE orders SET email_status = ? WHERE id = ?').run(emailResult.status, id);
-    const updated = db.prepare('SELECT * FROM orders WHERE id = ?').get(id) as RawOrderRow;
-    res.json({ order: buildPublicOrderStatus(updated, grants), emailSent: emailResult.sent });
-  } catch {
-    res.status(500).json({ error: 'تعذر إعادة إصدار الروابط.' });
-  }
-});
-
-app.post('/api/admin/orders/:id/revoke-tokens', requireAdmin, (req, res) => {
-  const id = Number(req.params.id);
-  db.prepare('UPDATE download_tokens SET revoked = 1 WHERE order_id = ?').run(id);
-  res.json({ ok: true });
 });
 
 // Admin Coupons CRUD
@@ -1595,7 +1673,7 @@ app.delete('/api/admin/faqs/:id', requireAdmin, (req, res) => {
   res.json({ ok: true });
 });
 
-// Admin Settings Update
+// Admin Settings Update (including editable Bank Account Details)
 app.put('/api/admin/settings', requireAdmin, (req, res) => {
   const current = getStoreSettings();
   const incoming = req.body as Partial<StoreSettings>;
@@ -1607,12 +1685,44 @@ app.put('/api/admin/settings', requireAdmin, (req, res) => {
     return;
   }
 
+  const bankName = String(incoming.bankAccount?.bankName ?? current.bankAccount.bankName)
+    .trim()
+    .slice(0, 120);
+  const accountHolder = String(
+    incoming.bankAccount?.accountHolder ?? current.bankAccount.accountHolder
+  )
+    .trim()
+    .slice(0, 140);
+  const iban = String(incoming.bankAccount?.iban ?? current.bankAccount.iban)
+    .trim()
+    .slice(0, 60);
+  const accountNumber = String(
+    incoming.bankAccount?.accountNumber ?? current.bankAccount.accountNumber
+  )
+    .trim()
+    .slice(0, 60);
+  const transferNotes = String(
+    incoming.bankAccount?.transferNotes ?? current.bankAccount.transferNotes
+  )
+    .trim()
+    .slice(0, 500);
+  const contactEmail = String(incoming.contactEmail || current.contactEmail).trim();
+
+  if (!bankName || !accountHolder || !iban) {
+    res.status(400).json({ error: 'يرجى تعبئة اسم البنك واسم المستفيد ورقم الآيبان (IBAN).' });
+    return;
+  }
+  if (!isValidEmail(contactEmail)) {
+    res.status(400).json({ error: 'البريد الإلكتروني للتواصل غير صالح.' });
+    return;
+  }
+
   const nextSettings: StoreSettings = {
-    storeName: String(incoming.storeName || current.storeName).trim(),
-    contactEmail: String(incoming.contactEmail || current.contactEmail).trim(),
-    contactPhone: String(incoming.contactPhone || current.contactPhone).trim(),
-    twitterHandle: String(incoming.twitterHandle || current.twitterHandle).trim(),
-    supportHours: String(incoming.supportHours || current.supportHours).trim(),
+    storeName: String(incoming.storeName || current.storeName).trim().slice(0, 120),
+    contactEmail,
+    contactPhone: String(incoming.contactPhone || current.contactPhone).trim().slice(0, 40),
+    twitterHandle: String(incoming.twitterHandle || current.twitterHandle).trim().slice(0, 60),
+    supportHours: String(incoming.supportHours || current.supportHours).trim().slice(0, 120),
     downloadLinkExpiryHours: Math.max(
       1,
       Math.min(720, Math.floor(Number(incoming.downloadLinkExpiryHours || current.downloadLinkExpiryHours)))
@@ -1625,6 +1735,13 @@ app.put('/api/admin/settings', requireAdmin, (req, res) => {
       1,
       Math.min(20, Math.floor(Number(incoming.maxResendsPerOrder || current.maxResendsPerOrder)))
     ),
+    bankAccount: {
+      bankName,
+      accountHolder,
+      iban,
+      accountNumber,
+      transferNotes,
+    },
     currencies: {
       SAR: { ...current.currencies.SAR, rateFromSar: 1 },
       USD: { ...current.currencies.USD, rateFromSar: usdRate },
@@ -1637,7 +1754,7 @@ app.put('/api/admin/settings', requireAdmin, (req, res) => {
 });
 
 // ============================================================================
-// VITE DEV MIDDLEWARE / PRODUCTION STATIC SERVING
+// VITE DEV MIDDLEWARE / PRODUCTION STATIC SERVING + CLEAN ERROR HANDLER
 // ============================================================================
 async function startServer() {
   if (process.env.NODE_ENV !== 'production') {
@@ -1655,8 +1772,21 @@ async function startServer() {
     });
   }
 
+  app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+    if (err instanceof multer.MulterError) {
+      if (err.code === 'LIMIT_FILE_SIZE') {
+        res.status(413).json({ error: 'حجم الملف يتجاوز الحد الأقصى المسموح به.' });
+        return;
+      }
+      res.status(400).json({ error: 'تعذر معالجة الملف المرفوع.' });
+      return;
+    }
+    console.error('Unhandled server error:', err);
+    res.status(500).json({ error: 'حدث خطأ غير متوقع في الخادم.' });
+  });
+
   app.listen(PORT, '0.0.0.0', () => {
-    console.log(`MATE PAGE server running on http://0.0.0.0:${PORT}`);
+    console.log(`MATE PAGE server running on http://0.0.0.0:${PORT} (PAYMENT_PROVIDER=bank_transfer)`);
   });
 }
 

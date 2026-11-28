@@ -29,15 +29,27 @@ import {
   calculateSavingsPercent,
   formatMoney,
 } from './utils/pricing';
+import { STATIC_STOREFRONT_FALLBACK, safeParseJson } from './utils/staticFallback';
 
 const CART_STORAGE_KEY = 'matepage_cart_v1';
 
+const BASE_PREFIX = (import.meta.env.BASE_URL || '/').replace(/\/+$/, '');
+
+function isAdminRoutePath(pathname: string): boolean {
+  const normalized =
+    BASE_PREFIX && pathname.startsWith(BASE_PREFIX)
+      ? pathname.slice(BASE_PREFIX.length) || '/'
+      : pathname;
+  return normalized.startsWith('/admin');
+}
+
 export default function App() {
   const [view, setView] = useState<'storefront' | 'admin'>(() =>
-    window.location.pathname.startsWith('/admin') ? 'admin' : 'storefront'
+    isAdminRoutePath(window.location.pathname) ? 'admin' : 'storefront'
   );
 
   const [storefront, setStorefront] = useState<StorefrontPayload | null>(null);
+  const [staticDemoMode, setStaticDemoMode] = useState(false);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState('');
 
@@ -68,9 +80,12 @@ export default function App() {
   const fetchStorefront = useCallback(async () => {
     try {
       const res = await fetch('/api/storefront');
-      if (!res.ok) throw new Error('Storefront request failed');
-      const data = (await res.json()) as StorefrontPayload;
+      const data = res.ok ? await safeParseJson<StorefrontPayload>(res) : null;
+      if (!data || !Array.isArray(data.books)) {
+        throw new Error('Storefront backend unavailable');
+      }
       setStorefront(data);
+      setStaticDemoMode(false);
       setLoadError('');
       if (data.books.length > 0) {
         setSelectedBookId((prev) =>
@@ -81,7 +96,13 @@ export default function App() {
         setOpenFaqId((prev) => prev ?? data.faqs[0].id);
       }
     } catch {
-      setLoadError('تعذر تحميل بيانات المتجر حاليًا. يرجى تحديث الصفحة.');
+      // On static hosting (e.g. GitHub Pages) without the Express backend,
+      // render the public catalog & interactive chess puzzles instead of a blank error screen.
+      setStorefront(STATIC_STOREFRONT_FALLBACK);
+      setStaticDemoMode(true);
+      setLoadError('');
+      setSelectedBookId((prev) => prev ?? STATIC_STOREFRONT_FALLBACK.books[0]?.id ?? null);
+      setOpenFaqId((prev) => prev ?? STATIC_STOREFRONT_FALLBACK.faqs[0]?.id ?? null);
     } finally {
       setLoading(false);
     }
@@ -100,41 +121,18 @@ export default function App() {
     }
   }, [cart]);
 
-  // Handle hosted payment gateway return callbacks (?payment_return=1&invoice=...)
-  useEffect(() => {
-    const params = new URLSearchParams(window.location.search);
-    if (params.get('payment_return') === '1' && params.get('invoice')) {
-      const invoice = params.get('invoice')!;
-      const paymentId = params.get('id') || '';
-      const sessionId = params.get('session_id') || '';
-
-      fetch(`/api/orders/${encodeURIComponent(invoice)}/verify`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ paymentId, sessionId }),
-      })
-        .then((r) => r.json())
-        .then((data: { order?: OrderPublicStatus }) => {
-          if (data.order) {
-            setTrackedOrder(data.order);
-            setIsTrackerOpen(true);
-          }
-        })
-        .catch(() => {});
-    }
-  }, []);
-
-  // Sync SPA browser history for /admin
+  // Sync SPA browser history for /admin (respecting subpath base such as /moyasar/)
   useEffect(() => {
     const onPopState = () => {
-      setView(window.location.pathname.startsWith('/admin') ? 'admin' : 'storefront');
+      setView(isAdminRoutePath(window.location.pathname) ? 'admin' : 'storefront');
     };
     window.addEventListener('popstate', onPopState);
     return () => window.removeEventListener('popstate', onPopState);
   }, []);
 
   const navigateTo = (target: 'storefront' | 'admin') => {
-    const nextPath = target === 'admin' ? '/admin' : '/';
+    const nextPath =
+      target === 'admin' ? `${BASE_PREFIX}/admin` : `${BASE_PREFIX || ''}/`;
     if (window.location.pathname !== nextPath) {
       window.history.pushState({}, '', nextPath);
     }
@@ -412,13 +410,10 @@ export default function App() {
                     <p className="text-xs text-[#B8B0A0] flex flex-wrap items-center gap-x-3 gap-y-1">
                       <span className="inline-flex items-center gap-1.5">
                         <ShieldCheck className="h-3.5 w-3.5 text-[#D4AF37]" />
-                        <span>
-                          دفع آمن عبر مدى، <bdi dir="ltr">Visa</bdi>،{' '}
-                          <bdi dir="ltr">Mastercard</bdi>، و<bdi dir="ltr">Apple Pay</bdi>
-                        </span>
+                        <span>الدفع عبر التحويل البنكي المباشر مع رفع إيصال التحويل</span>
                       </span>
                       <span aria-hidden="true" className="text-[#F5F0E6]/25">·</span>
-                      <span>تسليم رقمي آمن بعد تأكيد الدفع</span>
+                      <span>رابط تحميل مؤقت وآمن بعد تأكيد وصول المبلغ</span>
                     </p>
                   </div>
 
@@ -694,20 +689,19 @@ export default function App() {
               </div>
             </div>
 
-            {/* Payment Methods */}
+            {/* Payment Method */}
             <div className="space-y-3">
-              <p className="text-sm font-bold text-[#F5F0E6]">وسائل الدفع المعتمدة</p>
-              <div className="flex flex-wrap items-center gap-x-4 gap-y-2 text-xs font-semibold text-[#F5F0E6]/85">
-                <span>مدى</span>
-                <span aria-hidden="true" className="text-[#D4AF37]/40">·</span>
-                <span className="font-montserrat">Visa</span>
-                <span aria-hidden="true" className="text-[#D4AF37]/40">·</span>
-                <span className="font-montserrat">Mastercard</span>
-                <span aria-hidden="true" className="text-[#D4AF37]/40">·</span>
-                <span className="font-montserrat">Apple Pay</span>
+              <p className="text-sm font-bold text-[#F5F0E6]">طريقة الدفع المعتمدة</p>
+              <div className="text-xs font-semibold text-[#D4AF37]">
+                التحويل البنكي المباشر
               </div>
               <p className="text-[11px] text-[#B8B0A0] leading-relaxed">
-                تتم جميع المدفوعات عبر صفحة الدفع المشفّرة التابعة لمزوّد الدفع المعتمد دون حفظ بيانات البطاقة.
+                عند إتمام الطلب تظهر بيانات الحساب البنكي لرفع صورة إيصال التحويل، ويُصدر رابط التحميل المؤقت والآمن فور التحقق الفعلي من وصول المبلغ.
+                {staticDemoMode && (
+                  <span className="block mt-1.5 text-[#D4AF37]/85">
+                    ملاحظة: هذه المعاينة الساكنة لا تتصل بخادم حاليًا؛ يتطلب إتمام الطلبات ولوحة الإدارة تشغيل الخادم المستقل.
+                  </span>
+                )}
               </p>
             </div>
           </div>
@@ -742,11 +736,19 @@ export default function App() {
         cart={cart}
         currency={currency}
         currencies={currencies}
+        bankAccount={
+          storefront?.settings.bankAccount ?? {
+            bankName: 'مصرف الراجحي',
+            accountHolder: 'MATE PAGE للكتب الرقمية',
+            iban: 'SA00 0000 0000 0000 0000 0000',
+            accountNumber: '',
+            transferNotes: '',
+          }
+        }
         payment={
           storefront?.payment ?? {
-            provider: 'unconfigured',
-            configured: false,
-            supportedMethods: ['مدى', 'Visa', 'Mastercard', 'Apple Pay'],
+            provider: 'bank_transfer',
+            labelAr: 'التحويل البنكي المباشر',
             emailConfigured: false,
           }
         }
@@ -761,6 +763,15 @@ export default function App() {
         isOpen={isTrackerOpen}
         initialOrder={trackedOrder}
         currencies={currencies}
+        bankAccount={
+          storefront?.settings.bankAccount ?? {
+            bankName: 'مصرف الراجحي',
+            accountHolder: 'MATE PAGE للكتب الرقمية',
+            iban: 'SA00 0000 0000 0000 0000 0000',
+            accountNumber: '',
+            transferNotes: '',
+          }
+        }
         onClose={() => setIsTrackerOpen(false)}
       />
     </div>

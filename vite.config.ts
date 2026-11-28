@@ -5,7 +5,12 @@ import path from 'path';
 import {defineConfig} from 'vite';
 
 export default defineConfig(() => {
+  const isGitHubPages =
+    process.env.GITHUB_PAGES === 'true' || process.env.GITHUB_ACTIONS === 'true';
+  const base = process.env.VITE_BASE_PATH || (isGitHubPages ? '/moyasar/' : '/');
+
   return {
+    base,
     plugins: [
       react(),
       tailwindcss(),
@@ -39,6 +44,20 @@ export default defineConfig(() => {
       hmr: process.env.DISABLE_HMR !== 'true',
       // Disable file watching when DISABLE_HMR is true to save CPU during agent edits.
       watch: process.env.DISABLE_HMR === 'true' ? null : {},
+      fs: {
+        deny: [
+          'data/**',
+          'storage/**',
+          'server/**',
+          'server.ts',
+          '.env',
+          '.env.*',
+          '*.db',
+          '*.db-*',
+          'package.json',
+          'bun.lock',
+        ],
+      },
     },
   };
 });

@@ -45,7 +45,7 @@ function buildOrderEmailHtml(payload: OrderEmailPayload): string {
       <h1 style="color:#D4AF37;margin:0 0 12px 0;font-size:22px;">MATE PAGE | ميت بيج</h1>
       <p style="font-size:15px;line-height:1.8;">مرحبًا ${escapeHtml(payload.customerName)}،</p>
       <p style="font-size:15px;line-height:1.8;">
-        تم تأكيد طلبك بنجاح برقم الفاتورة <strong>${escapeHtml(payload.invoiceNumber)}</strong>
+        تم التحقق من وصول الحوالة البنكية واعتماد طلبك بنجاح برقم الطلب <strong>${escapeHtml(payload.invoiceNumber)}</strong>
         بإجمالي <strong>${escapeHtml(payload.totalFormatted)}</strong>.
       </p>
       ${

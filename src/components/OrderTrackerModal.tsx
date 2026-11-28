@@ -3,19 +3,32 @@ import {
   AlertCircle,
   CheckCircle2,
   Download,
-  ExternalLink,
   Mail,
   RefreshCw,
   Search,
   X,
 } from 'lucide-react';
-import type { CurrencyConfig, CurrencyCode, OrderPublicStatus } from '../types/store';
+import type {
+  BankAccountSettings,
+  CurrencyCode,
+  CurrencyConfig,
+  OrderPublicStatus,
+} from '../types/store';
 import { formatMoney } from '../utils/pricing';
+import { safeParseJson } from '../utils/staticFallback';
+import {
+  BankDetailsBox,
+  ReceiptSubmittedNotice,
+  ReceiptUploadForm,
+  TransferApprovedNotice,
+  TransferRejectedNotice,
+} from './BankTransferCard';
 
 interface OrderTrackerModalProps {
   isOpen: boolean;
   initialOrder?: OrderPublicStatus | null;
   currencies: Record<CurrencyCode, CurrencyConfig>;
+  bankAccount: BankAccountSettings;
   onClose: () => void;
 }
 
@@ -23,15 +36,21 @@ export const OrderTrackerModal: React.FC<OrderTrackerModalProps> = ({
   isOpen,
   initialOrder = null,
   currencies,
+  bankAccount,
   onClose,
 }) => {
   const [invoiceNumber, setInvoiceNumber] = useState(initialOrder?.invoiceNumber || '');
   const [customerEmail, setCustomerEmail] = useState(initialOrder?.customerEmail || '');
   const [order, setOrder] = useState<OrderPublicStatus | null>(initialOrder);
+  const [activeBankAccount, setActiveBankAccount] = useState<BankAccountSettings>(bankAccount);
   const [loading, setLoading] = useState(false);
   const [resending, setResending] = useState(false);
   const [error, setError] = useState('');
   const [infoMessage, setInfoMessage] = useState('');
+
+  useEffect(() => {
+    setActiveBankAccount(bankAccount);
+  }, [bankAccount]);
 
   useEffect(() => {
     if (initialOrder) {
@@ -57,13 +76,23 @@ export const OrderTrackerModal: React.FC<OrderTrackerModalProps> = ({
           customerEmail: customerEmail.trim(),
         }),
       });
-      const data = (await res.json()) as { order?: OrderPublicStatus; error?: string };
+      const data = await safeParseJson<{
+        order?: OrderPublicStatus;
+        bankAccount?: BankAccountSettings;
+        error?: string;
+      }>(res);
+      if (!data) {
+        setOrder(null);
+        setError('تتبع الطلبات والتحقق من الإيصالات يتطلبان تشغيل خادم المتجر المستقل.');
+        return;
+      }
       if (!res.ok || !data.order) {
         setOrder(null);
         setError(data.error || 'تعذر العثور على الطلب.');
         return;
       }
       setOrder(data.order);
+      if (data.bankAccount) setActiveBankAccount(data.bankAccount);
     } catch {
       setError('حدث خطأ أثناء الاتصال بالخادم.');
     } finally {
@@ -85,17 +114,21 @@ export const OrderTrackerModal: React.FC<OrderTrackerModalProps> = ({
           customerEmail: order.customerEmail,
         }),
       });
-      const data = (await res.json()) as {
+      const data = await safeParseJson<{
         order?: OrderPublicStatus;
         message?: string;
         error?: string;
-      };
+      }>(res);
+      if (!data) {
+        setError('إعادة إصدار روابط التحميل تتطلب تشغيل خادم المتجر المستقل.');
+        return;
+      }
       if (!res.ok || !data.order) {
         setError(data.error || 'تعذر إعادة إرسال الرابط.');
         return;
       }
       setOrder(data.order);
-      setInfoMessage(data.message || 'تم تجديد روابط التحميل بنجاح.');
+      setInfoMessage(data.message || 'تم تجديد روابط التحميل المؤقتة بنجاح.');
     } catch {
       setError('حدث خطأ أثناء تجديد الروابط.');
     } finally {
@@ -110,14 +143,14 @@ export const OrderTrackerModal: React.FC<OrderTrackerModalProps> = ({
       aria-labelledby="order-tracker-title"
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-md p-4 overflow-y-auto"
     >
-      <div className="glass-card relative w-full max-w-2xl rounded-2xl p-6 sm:p-8 my-auto border border-[#D4AF37]/25">
+      <div className="glass-card relative w-full max-w-2xl rounded-2xl p-6 sm:p-8 my-auto border border-[#D4AF37]/25 max-h-[92vh] overflow-y-auto">
         <div className="flex items-start justify-between gap-4 border-b border-[#F5F0E6]/10 pb-4">
           <div>
             <h2 id="order-tracker-title" className="font-amiri text-2xl font-bold text-[#F5F0E6]">
-              تتبع الطلب وتحميل الكتب الرقمية
+              تتبع الطلب، رفع الإيصال، وتحميل الكتاب
             </h2>
             <p className="text-xs text-[#B8B0A0] mt-1">
-              أدخل رقم الفاتورة والبريد الإلكتروني للتحقق من حالة الدفع أو إصدار رابط تحميل جديد.
+              أدخل رقم الطلب والبريد الإلكتروني لرفع إيصال التحويل البنكي أو متابعة الاعتماد وتحميل نسختك الرقمية.
             </p>
           </div>
           <button
@@ -133,7 +166,7 @@ export const OrderTrackerModal: React.FC<OrderTrackerModalProps> = ({
         <form onSubmit={handleLookup} className="mt-5 grid grid-cols-1 sm:grid-cols-2 gap-3">
           <div>
             <label htmlFor="track-invoice" className="block text-xs font-semibold text-[#F5F0E6] mb-1">
-              رقم الفاتورة
+              رقم الطلب
             </label>
             <input
               id="track-invoice"
@@ -142,7 +175,7 @@ export const OrderTrackerModal: React.FC<OrderTrackerModalProps> = ({
               dir="ltr"
               value={invoiceNumber}
               onChange={(e) => setInvoiceNumber(e.target.value)}
-              placeholder="MP-20261127-XXXXXX"
+              placeholder="MP-20261128-XXXXXX"
               className="w-full rounded-lg bg-[#0D0F12] border border-[#F5F0E6]/15 px-3 py-2.5 text-sm text-[#F5F0E6] text-left font-montserrat"
             />
           </div>
@@ -191,16 +224,24 @@ export const OrderTrackerModal: React.FC<OrderTrackerModalProps> = ({
           <div className="mt-6 space-y-4 border-t border-[#F5F0E6]/10 pt-5">
             <div className="grid grid-cols-2 sm:grid-cols-3 gap-3 text-sm">
               <div className="rounded-lg bg-[#15181E] p-3 border border-[#F5F0E6]/10">
-                <p className="text-[11px] text-[#B8B0A0]">الفاتورة</p>
-                <p className="font-montserrat font-bold text-[#D4AF37] text-xs mt-1 tabular-nums">
+                <p className="text-[11px] text-[#B8B0A0]">رقم الطلب</p>
+                <p
+                  dir="ltr"
+                  className="font-montserrat font-bold text-[#D4AF37] text-xs mt-1 tabular-nums text-right"
+                >
                   {order.invoiceNumber}
                 </p>
               </div>
               <div className="rounded-lg bg-[#15181E] p-3 border border-[#F5F0E6]/10">
                 <p className="text-[11px] text-[#B8B0A0]">الحالة</p>
                 <p
+                  data-testid="tracker-order-status"
                   className={`font-bold text-xs mt-1 ${
-                    order.status === 'paid' ? 'text-emerald-400' : 'text-amber-300'
+                    order.status === 'paid'
+                      ? 'text-emerald-400'
+                      : order.status === 'rejected'
+                      ? 'text-[#F5A894]'
+                      : 'text-amber-300'
                   }`}
                 >
                   {order.statusLabelAr}
@@ -214,27 +255,74 @@ export const OrderTrackerModal: React.FC<OrderTrackerModalProps> = ({
               </div>
             </div>
 
-            {order.status === 'pending_payment' && (
-              <div className="rounded-xl bg-amber-950/30 border border-amber-500/35 p-4 text-xs text-[#F5F0E6]/90 space-y-3">
-                <p>
-                  {order.paymentNotice ||
-                    'لم يتم تأكيد الدفع لهذا الطلب بعد. ستُتاح روابط التحميل تلقائيًا فور تأكيد العملية من مزود الدفع.'}
-                </p>
-                {order.paymentUrl && (
-                  <a
-                    href={order.paymentUrl}
-                    className="inline-flex items-center gap-2 rounded-lg bg-[#D94E28] px-4 py-2 font-bold text-[#F5F0E6]"
-                  >
-                    استكمال الدفع الآمن
-                    <ExternalLink className="h-3.5 w-3.5" />
-                  </a>
-                )}
+            {order.status === 'awaiting_transfer' && (
+              <div className="space-y-4">
+                <BankDetailsBox
+                  bankAccount={activeBankAccount}
+                  invoiceNumber={order.invoiceNumber}
+                  amountFormatted={formatMoney(order.totalSar, order.currency, currencies)}
+                  amountSarFormatted={
+                    order.currency !== 'SAR'
+                      ? formatMoney(order.totalSar, 'SAR', currencies)
+                      : undefined
+                  }
+                />
+                <ReceiptUploadForm
+                  order={order}
+                  idPrefix="tracker-receipt"
+                  onUploaded={(updated, msg) => {
+                    setOrder(updated);
+                    setInfoMessage(msg);
+                    setError('');
+                  }}
+                />
+              </div>
+            )}
+
+            {order.status === 'receipt_submitted' && (
+              <div className="space-y-4">
+                <ReceiptSubmittedNotice order={order} />
+                <ReceiptUploadForm
+                  order={order}
+                  idPrefix="tracker-replace-receipt"
+                  onUploaded={(updated, msg) => {
+                    setOrder(updated);
+                    setInfoMessage(msg);
+                    setError('');
+                  }}
+                />
+              </div>
+            )}
+
+            {order.status === 'rejected' && (
+              <div className="space-y-4">
+                <TransferRejectedNotice order={order} />
+                <BankDetailsBox
+                  bankAccount={activeBankAccount}
+                  invoiceNumber={order.invoiceNumber}
+                  amountFormatted={formatMoney(order.totalSar, order.currency, currencies)}
+                  amountSarFormatted={
+                    order.currency !== 'SAR'
+                      ? formatMoney(order.totalSar, 'SAR', currencies)
+                      : undefined
+                  }
+                />
+                <ReceiptUploadForm
+                  order={order}
+                  idPrefix="tracker-reupload-receipt"
+                  onUploaded={(updated, msg) => {
+                    setOrder(updated);
+                    setInfoMessage(msg);
+                    setError('');
+                  }}
+                />
               </div>
             )}
 
             {order.status === 'paid' && (
               <div className="space-y-3">
-                <div className="flex items-center justify-between gap-3">
+                <TransferApprovedNotice />
+                <div className="flex items-center justify-between gap-3 pt-1">
                   <h3 className="text-sm font-bold text-[#D4AF37]">روابط التحميل المؤقتة والآمنة</h3>
                   <button
                     type="button"
@@ -254,7 +342,7 @@ export const OrderTrackerModal: React.FC<OrderTrackerModalProps> = ({
                   >
                     <div>
                       <p className="text-sm font-bold text-[#F5F0E6]">
-                        {dl.bookTitle} · <span className="font-montserrat">{dl.format.toUpperCase()}</span>
+                        {dl.bookTitle} · <bdi dir="ltr" className="font-montserrat">{dl.format.toUpperCase()}</bdi>
                       </p>
                       {dl.available ? (
                         <p className="text-[11px] text-[#B8B0A0] mt-0.5">
@@ -270,7 +358,7 @@ export const OrderTrackerModal: React.FC<OrderTrackerModalProps> = ({
                         className="inline-flex items-center gap-2 rounded-lg bg-[#D94E28] hover:bg-[#E55C36] px-4 py-2 text-xs font-bold text-[#F5F0E6] transition-colors"
                       >
                         <Download className="h-3.5 w-3.5" />
-                        تحميل {dl.format.toUpperCase()}
+                        تحميل <bdi dir="ltr">{dl.format.toUpperCase()}</bdi>
                       </a>
                     )}
                   </div>

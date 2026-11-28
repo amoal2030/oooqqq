@@ -8,6 +8,14 @@ export interface CurrencyConfig {
   decimals: number;
 }
 
+export interface BankAccountSettings {
+  bankName: string;
+  accountHolder: string;
+  iban: string;
+  accountNumber: string;
+  transferNotes: string;
+}
+
 export interface BookFeature {
   title: string;
   description: string;
@@ -68,13 +76,13 @@ export interface StoreSettings {
   downloadLinkExpiryHours: number;
   maxDownloadsPerToken: number;
   maxResendsPerOrder: number;
+  bankAccount: BankAccountSettings;
   currencies: Record<CurrencyCode, CurrencyConfig>;
 }
 
-export interface PaymentGatewayStatus {
-  provider: 'moyasar' | 'stripe' | 'unconfigured';
-  configured: boolean;
-  supportedMethods: string[];
+export interface PaymentMethodInfo {
+  provider: 'bank_transfer';
+  labelAr: string;
   emailConfigured: boolean;
 }
 
@@ -82,7 +90,7 @@ export interface StorefrontPayload {
   books: Book[];
   faqs: FaqItem[];
   settings: StoreSettings;
-  payment: PaymentGatewayStatus;
+  payment: PaymentMethodInfo;
 }
 
 export interface CartItem {
@@ -117,9 +125,16 @@ export interface OrderItemRecord {
   lineTotalSar: number;
 }
 
+export type OrderStatus =
+  | 'awaiting_transfer'
+  | 'receipt_submitted'
+  | 'paid'
+  | 'rejected'
+  | 'refunded';
+
 export interface OrderPublicStatus {
   invoiceNumber: string;
-  status: 'pending_payment' | 'paid' | 'failed' | 'refunded';
+  status: OrderStatus;
   statusLabelAr: string;
   customerName: string;
   customerEmail: string;
@@ -131,9 +146,11 @@ export interface OrderPublicStatus {
   discountSar: number;
   totalSar: number;
   couponCode: string | null;
-  paymentProvider: string;
-  paymentUrl: string | null;
-  paymentNotice: string | null;
+  paymentProvider: 'bank_transfer';
+  hasReceipt: boolean;
+  receiptUploadedAt: string | null;
+  receiptNote: string | null;
+  rejectionReason: string | null;
   emailStatus: string;
   createdAt: string;
   paidAt: string | null;
@@ -144,7 +161,9 @@ export interface OrderPublicStatus {
 export interface AdminOrderRecord extends OrderPublicStatus {
   id: number;
   customerPhone: string;
-  providerPaymentId: string | null;
+  receiptOriginalName: string | null;
+  receiptMimeType: string | null;
+  verificationReference: string | null;
   resendCount: number;
   downloadEventsCount: number;
 }
@@ -173,7 +192,9 @@ export interface AdminDownloadLog {
 export interface AdminAnalytics {
   totalRevenueSar: number;
   paidOrdersCount: number;
-  pendingOrdersCount: number;
+  awaitingTransferCount: number;
+  pendingReviewCount: number;
+  rejectedOrdersCount: number;
   totalDownloads: number;
   activeBooksCount: number;
   totalCustomers: number;

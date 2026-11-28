@@ -3,8 +3,10 @@ import {
   ArrowRight,
   BarChart3,
   BookOpen,
+  Building2,
   CheckCircle2,
   Download,
+  Eye,
   FileText,
   KeyRound,
   Lock,
@@ -18,6 +20,8 @@ import {
   Trash2,
   Upload,
   AlertCircle,
+  X,
+  XCircle,
 } from 'lucide-react';
 import type {
   AdminAnalytics,
@@ -28,9 +32,11 @@ import type {
   BookChapter,
   BookFeature,
   FaqItem,
-  PaymentGatewayStatus,
+  OrderStatus,
+  PaymentMethodInfo,
   StoreSettings,
 } from '../types/store';
+import { safeParseJson } from '../utils/staticFallback';
 import { MatePageLogo } from './MatePageLogo';
 
 interface AdminPanelProps {
@@ -46,7 +52,7 @@ interface AdminDashboardData {
   coupons: AdminCoupon[];
   downloadLogs: AdminDownloadLog[];
   settings: StoreSettings;
-  payment: PaymentGatewayStatus;
+  payment: PaymentMethodInfo;
 }
 
 interface BookFormState {
@@ -132,9 +138,19 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onExitAdmin, onStorefron
   const [editingBook, setEditingBook] = useState<BookFormState | null>(null);
   const [savingBook, setSavingBook] = useState(false);
 
-  // Order reconciliation modal-inline state
-  const [reconcileOrderId, setReconcileOrderId] = useState<number | null>(null);
-  const [reconcileRef, setReconcileRef] = useState('');
+  // Bank transfer receipt review & moderation state
+  const [orderFilter, setOrderFilter] = useState<'all' | OrderStatus>('all');
+  const [approveOrderId, setApproveOrderId] = useState<number | null>(null);
+  const [verificationRef, setVerificationRef] = useState('');
+  const [rejectOrderId, setRejectOrderId] = useState<number | null>(null);
+  const [rejectionReason, setRejectionReason] = useState('');
+  const [moderatingOrderId, setModeratingOrderId] = useState<number | null>(null);
+  const [previewReceipt, setPreviewReceipt] = useState<{
+    order: AdminOrderRecord;
+    objectUrl: string;
+    mimeType: string;
+  } | null>(null);
+  const [loadingReceiptId, setLoadingReceiptId] = useState<number | null>(null);
 
   // New coupon state
   const [newCouponCode, setNewCouponCode] = useState('');
@@ -148,6 +164,21 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onExitAdmin, onStorefron
   // Settings form state
   const [settingsForm, setSettingsForm] = useState<StoreSettings | null>(null);
 
+  const closeReceiptPreview = useCallback(() => {
+    setPreviewReceipt((prev) => {
+      if (prev) URL.revokeObjectURL(prev.objectUrl);
+      return null;
+    });
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (previewReceipt) {
+        URL.revokeObjectURL(previewReceipt.objectUrl);
+      }
+    };
+  }, [previewReceipt]);
+
   const showToast = (type: 'success' | 'error', text: string) => {
     setToast({ type, text });
     window.setTimeout(() => setToast(null), 5000);
@@ -155,8 +186,21 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onExitAdmin, onStorefron
 
   useEffect(() => {
     fetch('/api/admin/auth/status')
-      .then((r) => r.json())
-      .then((data) => {
+      .then(async (r) => {
+        const data = r.ok
+          ? await safeParseJson<{
+              envConfigured?: boolean;
+              hasClaimedPassword?: boolean;
+              canClaim?: boolean;
+            }>(r)
+          : null;
+        if (!data) {
+          setAuthError(
+            'لوحة الإدارة غير متاحة على الاستضافة الساكنة (GitHub Pages)؛ يجب تشغيل خادم Node.js/Express المستقل لإدارة المتجر واعتماد الحوالات.'
+          );
+          setAuthStatus((prev) => ({ ...prev, loaded: true }));
+          return;
+        }
         setAuthStatus({
           loaded: true,
           envConfigured: Boolean(data.envConfigured),
@@ -165,6 +209,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onExitAdmin, onStorefron
         });
       })
       .catch(() => {
+        setAuthError('تعذر الاتصال بخادم الإدارة.');
         setAuthStatus((prev) => ({ ...prev, loaded: true }));
       });
   }, []);
@@ -180,7 +225,11 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onExitAdmin, onStorefron
         setDashboard(null);
         return;
       }
-      const data = (await res.json()) as AdminDashboardData;
+      const data = await safeParseJson<AdminDashboardData>(res);
+      if (!data) {
+        showToast('error', 'تعذر تحميل بيانات لوحة الإدارة من الخادم.');
+        return;
+      }
       setDashboard(data);
       setSettingsForm(data.settings);
     } catch {
@@ -219,7 +268,11 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onExitAdmin, onStorefron
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ password: passwordInput }),
       });
-      const data = (await res.json()) as { token?: string; error?: string };
+      const data = await safeParseJson<{ token?: string; error?: string }>(res);
+      if (!data) {
+        setAuthError('لوحة الإدارة تتطلب تشغيل الخادم المستقل ولا تعمل على الاستضافة الساكنة.');
+        return;
+      }
       if (!res.ok || !data.token) {
         setAuthError(data.error || 'تعذر تسجيل الدخول.');
         return;
@@ -356,22 +409,86 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onExitAdmin, onStorefron
     }
   };
 
-  const handleReconcileOrder = async (orderId: number) => {
-    if (!adminToken || reconcileRef.trim().length < 3) return;
-    const res = await adminFetch(`/api/admin/orders/${orderId}/confirm-verified-payment`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ paymentReference: reconcileRef.trim() }),
-    });
-    const data = await res.json();
-    if (!res.ok) {
-      showToast('error', data.error || 'تعذر تأكيد التسوية.');
+  const handlePreviewReceipt = async (order: AdminOrderRecord) => {
+    if (!adminToken) return;
+    setLoadingReceiptId(order.id);
+    try {
+      const res = await adminFetch(`/api/admin/orders/${order.id}/receipt`);
+      if (!res.ok) {
+        const errData = (await res.json().catch(() => ({}))) as { error?: string };
+        showToast('error', errData.error || 'تعذر فتح صورة الإيصال.');
+        return;
+      }
+      const blob = await res.blob();
+      const objectUrl = URL.createObjectURL(blob);
+      setPreviewReceipt((prev) => {
+        if (prev) URL.revokeObjectURL(prev.objectUrl);
+        return {
+          order,
+          objectUrl,
+          mimeType: order.receiptMimeType || blob.type || 'image/png',
+        };
+      });
+    } catch {
+      showToast('error', 'حدث خطأ أثناء تحميل الإيصال من وحدة التخزين الخاصة.');
+    } finally {
+      setLoadingReceiptId(null);
+    }
+  };
+
+  const handleApproveTransfer = async (orderId: number) => {
+    if (!adminToken) return;
+    setModeratingOrderId(orderId);
+    try {
+      const res = await adminFetch(`/api/admin/orders/${orderId}/approve-transfer`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ verificationReference: verificationRef.trim() }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        showToast('error', data.error || 'تعذر اعتماد التحويل البنكي.');
+        return;
+      }
+      setApproveOrderId(null);
+      setVerificationRef('');
+      closeReceiptPreview();
+      showToast(
+        'success',
+        data.message || 'تم اعتماد التحويل البنكي وإصدار رابط التحميل المؤقت للعميل.'
+      );
+      await fetchDashboard(adminToken);
+    } finally {
+      setModeratingOrderId(null);
+    }
+  };
+
+  const handleRejectTransfer = async (orderId: number) => {
+    if (!adminToken) return;
+    if (rejectionReason.trim().length < 3) {
+      showToast('error', 'يرجى كتابة سبب واضح لرفض الإيصال (3 أحرف على الأقل).');
       return;
     }
-    setReconcileOrderId(null);
-    setReconcileRef('');
-    showToast('success', 'تم توثيق استلام الدفع وإصدار روابط التحميل المؤقتة للعميل.');
-    await fetchDashboard(adminToken);
+    setModeratingOrderId(orderId);
+    try {
+      const res = await adminFetch(`/api/admin/orders/${orderId}/reject-transfer`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ rejectionReason: rejectionReason.trim() }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        showToast('error', data.error || 'تعذر رفض الإيصال.');
+        return;
+      }
+      setRejectOrderId(null);
+      setRejectionReason('');
+      closeReceiptPreview();
+      showToast('success', data.message || 'تم رفض الإيصال وحفظ سبب الرفض للعميل.');
+      await fetchDashboard(adminToken);
+    } finally {
+      setModeratingOrderId(null);
+    }
   };
 
   const handleReissueTokens = async (orderId: number) => {
@@ -636,10 +753,15 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onExitAdmin, onStorefron
         {/* Section Tabs */}
         <div className="flex flex-wrap items-center gap-2 border-b border-[#F5F0E6]/10 pb-4 mb-8">
           {[
-            { id: 'overview', label: 'الإحصائيات والجاهزية', icon: BarChart3 },
-            { id: 'books', label: 'الكتب والملفات المرخصة', icon: BookOpen },
-            { id: 'orders', label: 'الطلبات والمدفوعات والتحميلات', icon: ShoppingCart },
-            { id: 'settings', label: 'العملات والإعدادات والأسئلة', icon: Settings },
+            { id: 'overview', label: 'الإحصائيات والجاهزية', icon: BarChart3, badge: 0 },
+            {
+              id: 'orders',
+              label: 'مراجعة التحويلات والإيصالات',
+              icon: ShoppingCart,
+              badge: dashboard?.analytics.pendingReviewCount ?? 0,
+            },
+            { id: 'books', label: 'الكتب والملفات المرخصة', icon: BookOpen, badge: 0 },
+            { id: 'settings', label: 'الحساب البنكي والإعدادات', icon: Settings, badge: 0 },
           ].map((item) => {
             const Icon = item.icon;
             const active = tab === item.id;
@@ -656,6 +778,15 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onExitAdmin, onStorefron
               >
                 <Icon className="h-4 w-4" />
                 {item.label}
+                {item.badge > 0 && (
+                  <span
+                    className={`rounded-md px-1.5 py-0.5 font-montserrat text-[11px] font-bold tabular-nums ${
+                      active ? 'bg-[#0D0F12]/40 text-[#F5F0E6]' : 'bg-amber-500/20 text-amber-300'
+                    }`}
+                  >
+                    {item.badge}
+                  </span>
+                )}
               </button>
             );
           })}
@@ -677,25 +808,30 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onExitAdmin, onStorefron
             {/* TAB 1: ANALYTICS & OVERVIEW */}
             {tab === 'overview' && (
               <div className="space-y-6">
-                <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+                <div className="grid grid-cols-2 lg:grid-cols-5 gap-4">
                   {[
                     {
-                      label: 'إجمالي المبيعات المؤكدة',
+                      label: 'إجمالي المبيعات المعتمدة',
                       value: `${dashboard.analytics.totalRevenueSar.toLocaleString('en-US')} ر.س`,
                       accent: 'text-[#D4AF37]',
                     },
                     {
-                      label: 'الطلبات المدفوعة',
+                      label: 'إيصالات بانتظار المراجعة',
+                      value: String(dashboard.analytics.pendingReviewCount),
+                      accent: 'text-amber-300',
+                    },
+                    {
+                      label: 'بانتظار التحويل',
+                      value: String(dashboard.analytics.awaitingTransferCount),
+                      accent: 'text-[#F5F0E6]',
+                    },
+                    {
+                      label: 'الطلبات المعتمدة',
                       value: String(dashboard.analytics.paidOrdersCount),
                       accent: 'text-emerald-400',
                     },
                     {
-                      label: 'بانتظار الدفع',
-                      value: String(dashboard.analytics.pendingOrdersCount),
-                      accent: 'text-amber-300',
-                    },
-                    {
-                      label: 'إجمالي التحميلات الرقمية',
+                      label: 'التحميلات الرقمية',
                       value: String(dashboard.analytics.totalDownloads),
                       accent: 'text-[#F5F0E6]',
                     },
@@ -709,24 +845,60 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onExitAdmin, onStorefron
                   ))}
                 </div>
 
-                {/* External Providers Configuration Summary */}
-                <div className="glass-card rounded-xl p-6 space-y-3">
-                  <h2 className="font-amiri text-xl font-bold text-[#F5F0E6]">حالة الربط مع الخدمات الخارجية</h2>
-                  <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-sm">
-                    <div className="rounded-lg bg-[#0D0F12]/80 border border-[#F5F0E6]/10 p-4">
-                      <p className="font-semibold text-[#F5F0E6]">بوابة الدفع الإلكترونية</p>
-                      <p className="text-xs text-[#B8B0A0] mt-1">
-                        {dashboard.payment.configured
-                          ? `مُفعّلة (${dashboard.payment.provider.toUpperCase()}) — يدعم ${dashboard.payment.supportedMethods.join('، ')}`
-                          : 'غير مُفعّلة بعد — أضف MOYASAR_SECRET_KEY + MOYASAR_WEBHOOK_SECRET أو STRIPE_SECRET_KEY + STRIPE_WEBHOOK_SECRET في متغيرات البيئة.'}
-                      </p>
+                {dashboard.analytics.pendingReviewCount > 0 && (
+                  <div className="rounded-xl bg-amber-950/35 border border-amber-500/40 p-4 flex flex-wrap items-center justify-between gap-4">
+                    <div className="text-sm text-amber-200">
+                      يوجد{' '}
+                      <strong className="font-montserrat text-amber-300">
+                        {dashboard.analytics.pendingReviewCount}
+                      </strong>{' '}
+                      إيصال تحويل بنكي بانتظار المراجعة والتحقق من وصول المبلغ.
                     </div>
-                    <div className="rounded-lg bg-[#0D0F12]/80 border border-[#F5F0E6]/10 p-4">
-                      <p className="font-semibold text-[#F5F0E6]">خدمة البريد الإلكتروني التلقائي</p>
-                      <p className="text-xs text-[#B8B0A0] mt-1">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setOrderFilter('receipt_submitted');
+                        setTab('orders');
+                      }}
+                      className="rounded-lg bg-[#D94E28] hover:bg-[#E55C36] px-4 py-2 text-xs font-bold text-[#F5F0E6] cursor-pointer"
+                    >
+                      مراجعة الإيصالات الآن
+                    </button>
+                  </div>
+                )}
+
+                {/* Bank Transfer & Email Configuration Summary */}
+                <div className="glass-card rounded-xl p-6 space-y-3">
+                  <h2 className="font-amiri text-xl font-bold text-[#F5F0E6]">
+                    إعداد طريقة الدفع والتسليم الرقمي
+                  </h2>
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-sm">
+                    <div className="rounded-lg bg-[#0D0F12]/80 border border-[#F5F0E6]/10 p-4 space-y-1.5">
+                      <p className="font-semibold text-[#F5F0E6] flex items-center gap-2">
+                        <Building2 className="h-4 w-4 text-[#D4AF37]" />
+                        {dashboard.payment.labelAr}
+                      </p>
+                      <p className="text-xs text-[#B8B0A0]">
+                        الإعداد المعتمد: <bdi dir="ltr" className="font-montserrat text-[#D4AF37]">PAYMENT_PROVIDER=bank_transfer</bdi>
+                      </p>
+                      <p className="text-xs text-[#B8B0A0]">
+                        الحساب المعروض للعملاء: <strong className="text-[#F5F0E6]">{dashboard.settings.bankAccount.bankName}</strong> ·{' '}
+                        <bdi dir="ltr" className="font-montserrat">{dashboard.settings.bankAccount.iban}</bdi>
+                      </p>
+                      <button
+                        type="button"
+                        onClick={() => setTab('settings')}
+                        className="text-xs text-[#D4AF37] hover:underline cursor-pointer pt-1"
+                      >
+                        تعديل بيانات الحساب البنكي
+                      </button>
+                    </div>
+                    <div className="rounded-lg bg-[#0D0F12]/80 border border-[#F5F0E6]/10 p-4 space-y-1.5">
+                      <p className="font-semibold text-[#F5F0E6]">إرسال رابط التحميل بالبريد الإلكتروني</p>
+                      <p className="text-xs text-[#B8B0A0]">
                         {dashboard.payment.emailConfigured
-                          ? 'مُفعّلة — تُرسل فواتير التأكيد وروابط التحميل تلقائيًا.'
-                          : 'غير مُفعّلة بعد — أضف RESEND_API_KEY أو إعدادات SMTP_* لإرسال رسائل التأكيد بالبريد.'}
+                          ? 'مُفعّلة — يُرسل رابط التحميل المؤقت تلقائيًا لبريد العميل فور اعتمادك للتحويل.'
+                          : 'اختيارية (غير مربوطة بـ RESEND_API_KEY / SMTP بعد) — عند اعتماد التحويل يظهر رابط التحميل المؤقت فورًا للعميل في نافذة «تتبع الطلب».'}
                       </p>
                     </div>
                   </div>
@@ -1058,135 +1230,302 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onExitAdmin, onStorefron
               </div>
             )}
 
-            {/* TAB 3: ORDERS, PAYMENTS, COUPONS & DOWNLOAD LOGS */}
+            {/* TAB 3: BANK TRANSFER RECEIPTS REVIEW, ORDERS, COUPONS & DOWNLOAD LOGS */}
             {tab === 'orders' && (
               <div className="space-y-8">
-                {/* Orders Table */}
-                <div className="glass-card rounded-2xl p-6 space-y-4">
-                  <h2 className="font-amiri text-2xl font-bold text-[#F5F0E6]">
-                    الطلبات والعملاء ({dashboard.orders.length})
-                  </h2>
+                {/* Bank Transfers & Receipts Review Section */}
+                <div className="glass-card rounded-2xl p-6 space-y-5">
+                  <div className="flex flex-wrap items-center justify-between gap-4">
+                    <div>
+                      <h2 className="font-amiri text-2xl font-bold text-[#F5F0E6]">
+                        مراجعة إيصالات التحويل البنكي والطلبات ({dashboard.orders.length})
+                      </h2>
+                      <p className="text-xs text-[#B8B0A0] mt-1">
+                        تحقّق دائمًا من وصول المبلغ الفعلي إلى حسابك البنكي قبل اعتماد الطلب وإصدار رابط التحميل المؤقت.
+                      </p>
+                    </div>
 
-                  {dashboard.orders.length === 0 ? (
-                    <p className="text-sm text-[#B8B0A0] py-6">لا توجد طلبات مسجّلة حتى الآن.</p>
-                  ) : (
-                    <div className="overflow-x-auto">
-                      <table className="w-full text-right text-xs sm:text-sm">
-                        <thead>
-                          <tr className="border-b border-[#F5F0E6]/10 text-[#B8B0A0]">
-                            <th className="py-3 px-2 font-semibold">الفاتورة</th>
-                            <th className="py-3 px-2 font-semibold">العميل</th>
-                            <th className="py-3 px-2 font-semibold">الإجمالي</th>
-                            <th className="py-3 px-2 font-semibold">الحالة</th>
-                            <th className="py-3 px-2 font-semibold">التحميلات</th>
-                            <th className="py-3 px-2 font-semibold">إجراءات</th>
-                          </tr>
-                        </thead>
-                        <tbody className="divide-y divide-[#F5F0E6]/5">
-                          {dashboard.orders.map((ord) => (
-                            <tr key={ord.id} className="align-top">
-                              <td className="py-3 px-2 font-montserrat font-semibold text-[#D4AF37] tabular-nums whitespace-nowrap">
-                                {ord.invoiceNumber}
-                                <div className="text-[11px] font-normal text-[#B8B0A0] mt-0.5">
-                                  {new Date(ord.createdAt).toLocaleDateString('ar-SA')}
+                    {/* Filter buttons */}
+                    <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                      {(
+                        [
+                          { id: 'all', label: 'الكل' },
+                          {
+                            id: 'receipt_submitted',
+                            label: `بانتظار المراجعة (${dashboard.analytics.pendingReviewCount})`,
+                          },
+                          {
+                            id: 'awaiting_transfer',
+                            label: `بانتظار التحويل (${dashboard.analytics.awaitingTransferCount})`,
+                          },
+                          { id: 'paid', label: `معتمد (${dashboard.analytics.paidOrdersCount})` },
+                          {
+                            id: 'rejected',
+                            label: `مرفوض (${dashboard.analytics.rejectedOrdersCount})`,
+                          },
+                        ] as const
+                      ).map((f) => (
+                        <button
+                          key={f.id}
+                          type="button"
+                          onClick={() => setOrderFilter(f.id)}
+                          className={`rounded-lg px-3 py-1.5 font-semibold transition-colors cursor-pointer ${
+                            orderFilter === f.id
+                              ? 'bg-[#D94E28] text-[#F5F0E6]'
+                              : 'bg-[#0D0F12] text-[#B8B0A0] border border-[#F5F0E6]/10 hover:text-[#F5F0E6]'
+                          }`}
+                        >
+                          {f.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  {(() => {
+                    const filteredOrders =
+                      orderFilter === 'all'
+                        ? dashboard.orders
+                        : dashboard.orders.filter((o) => o.status === orderFilter);
+
+                    if (filteredOrders.length === 0) {
+                      return (
+                        <p className="text-sm text-[#B8B0A0] py-8 text-center">
+                          لا توجد طلبات ضمن هذا التصنيف حاليًا.
+                        </p>
+                      );
+                    }
+
+                    return (
+                      <div className="space-y-4">
+                        {filteredOrders.map((ord) => (
+                          <div
+                            key={ord.id}
+                            className="rounded-xl bg-[#0D0F12]/85 border border-[#F5F0E6]/10 p-4 sm:p-5 space-y-4"
+                          >
+                            <div className="flex flex-wrap items-start justify-between gap-4">
+                              <div className="space-y-1">
+                                <div className="flex flex-wrap items-center gap-2.5">
+                                  <span
+                                    dir="ltr"
+                                    className="font-montserrat text-sm font-bold text-[#D4AF37] tabular-nums"
+                                  >
+                                    {ord.invoiceNumber}
+                                  </span>
+                                  <span
+                                    className={`text-xs font-bold ${
+                                      ord.status === 'paid'
+                                        ? 'text-emerald-400'
+                                        : ord.status === 'rejected'
+                                        ? 'text-[#F5A894]'
+                                        : 'text-amber-300'
+                                    }`}
+                                  >
+                                    · {ord.statusLabelAr}
+                                  </span>
                                 </div>
-                              </td>
-                              <td className="py-3 px-2">
-                                <p className="font-semibold text-[#F5F0E6]">{ord.customerName}</p>
-                                <p className="text-xs text-[#B8B0A0] font-montserrat">{ord.customerEmail}</p>
-                                {ord.customerPhone && (
-                                  <p className="text-[11px] text-[#B8B0A0] font-montserrat">{ord.customerPhone}</p>
-                                )}
-                              </td>
-                              <td className="py-3 px-2 font-montserrat tabular-nums whitespace-nowrap">
-                                {ord.totalSar} ر.س
-                                <div className="text-[11px] text-[#B8B0A0]">({ord.currency})</div>
-                              </td>
-                              <td className="py-3 px-2">
-                                <span
-                                  className={`font-semibold ${
-                                    ord.status === 'paid' ? 'text-emerald-400' : 'text-amber-300'
-                                  }`}
-                                >
-                                  {ord.statusLabelAr}
-                                </span>
-                                {ord.providerPaymentId && (
-                                  <div className="text-[10px] font-montserrat text-[#B8B0A0] mt-0.5">
-                                    {ord.providerPaymentId}
+                                <p className="text-sm font-semibold text-[#F5F0E6]">
+                                  {ord.customerName}{' '}
+                                  <span className="text-xs font-normal text-[#B8B0A0] font-montserrat" dir="ltr">
+                                    ({ord.customerEmail})
+                                  </span>
+                                  {ord.customerPhone && (
+                                    <span className="text-xs font-normal text-[#B8B0A0] font-montserrat mr-2" dir="ltr">
+                                      {ord.customerPhone}
+                                    </span>
+                                  )}
+                                </p>
+                                <p className="text-xs text-[#B8B0A0]">
+                                  {ord.items.map((i) => `${i.bookTitle} × ${i.quantity}`).join('، ')} ·{' '}
+                                  {new Date(ord.createdAt).toLocaleString('ar-SA')}
+                                </p>
+                              </div>
+
+                              <div className="text-left shrink-0">
+                                <p className="font-montserrat text-base font-bold text-[#F5F0E6] tabular-nums">
+                                  {ord.totalSar} ر.س
+                                </p>
+                                <p className="text-[11px] text-[#B8B0A0]">
+                                  العملة المعروضة: <bdi dir="ltr">{ord.currency}</bdi> · التحميلات:{' '}
+                                  <span className="font-montserrat">{ord.downloadEventsCount}</span>
+                                </p>
+                              </div>
+                            </div>
+
+                            {/* Receipt info / notes / rejection reason */}
+                            {(ord.hasReceipt || ord.rejectionReason || ord.verificationReference) && (
+                              <div className="rounded-lg bg-[#15181E] border border-[#F5F0E6]/8 p-3 text-xs space-y-1.5">
+                                {ord.hasReceipt && (
+                                  <div className="flex flex-wrap items-center justify-between gap-2">
+                                    <span className="text-[#F5F0E6]">
+                                      إيصال مرفوع:{' '}
+                                      <strong className="font-montserrat text-[#D4AF37]">
+                                        {ord.receiptOriginalName || 'إيصال تحويل'}
+                                      </strong>
+                                      {ord.receiptUploadedAt && (
+                                        <span className="text-[#B8B0A0] mr-2">
+                                          ({new Date(ord.receiptUploadedAt).toLocaleString('ar-SA')})
+                                        </span>
+                                      )}
+                                    </span>
+                                    <button
+                                      type="button"
+                                      onClick={() => handlePreviewReceipt(ord)}
+                                      disabled={loadingReceiptId === ord.id}
+                                      className="inline-flex items-center gap-1.5 rounded-lg border border-[#D4AF37]/45 bg-[#D4AF37]/10 px-3 py-1.5 text-xs font-bold text-[#D4AF37] hover:bg-[#D4AF37]/20 cursor-pointer disabled:opacity-50"
+                                    >
+                                      <Eye className="h-3.5 w-3.5" />
+                                      {loadingReceiptId === ord.id ? 'جاري التحميل...' : 'معاينة الإيصال'}
+                                    </button>
                                   </div>
                                 )}
-                              </td>
-                              <td className="py-3 px-2 font-montserrat tabular-nums">
-                                {ord.downloadEventsCount}
-                              </td>
-                              <td className="py-3 px-2 space-y-2">
-                                {ord.status === 'pending_payment' && (
-                                  <div>
-                                    {reconcileOrderId === ord.id ? (
-                                      <div className="flex flex-col gap-1.5 min-w-[190px]">
-                                        <input
-                                          type="text"
-                                          value={reconcileRef}
-                                          onChange={(e) => setReconcileRef(e.target.value)}
-                                          placeholder="مرجع التسوية البنكية / البوابة"
-                                          className="rounded bg-[#0D0F12] border border-[#F5F0E6]/20 px-2 py-1 text-xs"
-                                        />
-                                        <div className="flex gap-1.5">
-                                          <button
-                                            type="button"
-                                            onClick={() => handleReconcileOrder(ord.id)}
-                                            className="rounded bg-emerald-700 px-2.5 py-1 text-[11px] font-bold text-white cursor-pointer"
-                                          >
-                                            توثيق الدفع
-                                          </button>
-                                          <button
-                                            type="button"
-                                            onClick={() => {
-                                              setReconcileOrderId(null);
-                                              setReconcileRef('');
-                                            }}
-                                            className="rounded border border-[#F5F0E6]/15 px-2 py-1 text-[11px] text-[#B8B0A0] cursor-pointer"
-                                          >
-                                            إلغاء
-                                          </button>
-                                        </div>
+                                {ord.receiptNote && (
+                                  <p className="text-[#B8B0A0]">
+                                    <strong className="text-[#F5F0E6]">ملاحظة العميل: </strong>
+                                    {ord.receiptNote}
+                                  </p>
+                                )}
+                                {ord.rejectionReason && (
+                                  <p className="text-[#F5A894]">
+                                    <strong>سبب الرفض المسجّل: </strong>
+                                    {ord.rejectionReason}
+                                  </p>
+                                )}
+                                {ord.verificationReference && (
+                                  <p className="text-emerald-300">
+                                    <strong>مرجع التحقق البنكي: </strong>
+                                    {ord.verificationReference}
+                                  </p>
+                                )}
+                              </div>
+                            )}
+
+                            {/* Action Controls */}
+                            <div className="flex flex-wrap items-center gap-2.5 pt-1">
+                              {ord.status !== 'paid' && ord.status !== 'refunded' && (
+                                <>
+                                  {approveOrderId === ord.id ? (
+                                    <div className="w-full rounded-xl bg-emerald-950/30 border border-emerald-500/35 p-3.5 space-y-2.5">
+                                      <p className="text-xs font-semibold text-emerald-300">
+                                        تأكيد استلام المبلغ الفعلي ({ord.totalSar} ر.س) في الحساب البنكي واعتماد الطلب:
+                                      </p>
+                                      <input
+                                        type="text"
+                                        value={verificationRef}
+                                        onChange={(e) => setVerificationRef(e.target.value)}
+                                        placeholder="رقم المرجع البنكي أو ملاحظة التحقق (اختياري)"
+                                        className="w-full rounded-lg bg-[#0D0F12] border border-[#F5F0E6]/20 px-3 py-2 text-xs text-[#F5F0E6]"
+                                      />
+                                      <div className="flex flex-wrap gap-2">
+                                        <button
+                                          type="button"
+                                          disabled={moderatingOrderId === ord.id}
+                                          onClick={() => handleApproveTransfer(ord.id)}
+                                          className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-700 hover:bg-emerald-600 px-4 py-2 text-xs font-bold text-white cursor-pointer disabled:opacity-50"
+                                        >
+                                          <CheckCircle2 className="h-3.5 w-3.5" />
+                                          تأكيد وصول المبلغ وإصدار رابط التحميل
+                                        </button>
+                                        <button
+                                          type="button"
+                                          onClick={() => {
+                                            setApproveOrderId(null);
+                                            setVerificationRef('');
+                                          }}
+                                          className="rounded-lg border border-[#F5F0E6]/15 px-3 py-2 text-xs text-[#B8B0A0] cursor-pointer"
+                                        >
+                                          إلغاء
+                                        </button>
                                       </div>
-                                    ) : (
+                                    </div>
+                                  ) : rejectOrderId === ord.id ? (
+                                    <div className="w-full rounded-xl bg-[#D94E28]/12 border border-[#D94E28]/45 p-3.5 space-y-2.5">
+                                      <p className="text-xs font-semibold text-[#F5A894]">
+                                        اكتب سبب رفض الإيصال (سيظهر للعميل ليعيد التحويل أو يرفع إيصالًا واضحًا):
+                                      </p>
+                                      <input
+                                        type="text"
+                                        value={rejectionReason}
+                                        onChange={(e) => setRejectionReason(e.target.value)}
+                                        placeholder="مثال: المبلغ المحوّل أقل من قيمة الطلب أو الإيصال غير واضح"
+                                        className="w-full rounded-lg bg-[#0D0F12] border border-[#F5F0E6]/20 px-3 py-2 text-xs text-[#F5F0E6]"
+                                      />
+                                      <div className="flex flex-wrap gap-2">
+                                        <button
+                                          type="button"
+                                          disabled={moderatingOrderId === ord.id}
+                                          onClick={() => handleRejectTransfer(ord.id)}
+                                          className="inline-flex items-center gap-1.5 rounded-lg bg-[#D94E28] hover:bg-[#E55C36] px-4 py-2 text-xs font-bold text-white cursor-pointer disabled:opacity-50"
+                                        >
+                                          <XCircle className="h-3.5 w-3.5" />
+                                          تأكيد رفض الإيصال
+                                        </button>
+                                        <button
+                                          type="button"
+                                          onClick={() => {
+                                            setRejectOrderId(null);
+                                            setRejectionReason('');
+                                          }}
+                                          className="rounded-lg border border-[#F5F0E6]/15 px-3 py-2 text-xs text-[#B8B0A0] cursor-pointer"
+                                        >
+                                          إلغاء
+                                        </button>
+                                      </div>
+                                    </div>
+                                  ) : (
+                                    <>
                                       <button
                                         type="button"
-                                        onClick={() => setReconcileOrderId(ord.id)}
-                                        className="text-xs font-semibold text-[#D4AF37] hover:underline cursor-pointer"
+                                        onClick={() => {
+                                          setRejectOrderId(null);
+                                          setApproveOrderId(ord.id);
+                                          setVerificationRef('');
+                                        }}
+                                        className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-700/90 hover:bg-emerald-600 px-3.5 py-2 text-xs font-bold text-white cursor-pointer"
                                       >
-                                        توثيق تسوية مؤكدة
+                                        <CheckCircle2 className="h-3.5 w-3.5" />
+                                        اعتماد التحويل وإصدار الرابط
                                       </button>
-                                    )}
-                                  </div>
-                                )}
-                                {ord.status === 'paid' && (
-                                  <div className="flex flex-wrap gap-2">
-                                    <button
-                                      type="button"
-                                      onClick={() => handleReissueTokens(ord.id)}
-                                      className="text-xs text-[#D4AF37] hover:underline cursor-pointer"
-                                    >
-                                      تجديد الرابط
-                                    </button>
-                                    <button
-                                      type="button"
-                                      onClick={() => handleRevokeTokens(ord.id)}
-                                      className="text-xs text-[#F5A894] hover:underline cursor-pointer"
-                                    >
-                                      إلغاء الروابط
-                                    </button>
-                                  </div>
-                                )}
-                              </td>
-                            </tr>
-                          ))}
-                        </tbody>
-                      </table>
-                    </div>
-                  )}
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          setApproveOrderId(null);
+                                          setRejectOrderId(ord.id);
+                                          setRejectionReason('');
+                                        }}
+                                        className="inline-flex items-center gap-1.5 rounded-lg border border-[#D94E28]/50 px-3.5 py-2 text-xs font-semibold text-[#F5A894] hover:bg-[#D94E28]/15 cursor-pointer"
+                                      >
+                                        <XCircle className="h-3.5 w-3.5" />
+                                        رفض الإيصال
+                                      </button>
+                                    </>
+                                  )}
+                                </>
+                              )}
+
+                              {ord.status === 'paid' && (
+                                <div className="flex flex-wrap gap-3 text-xs">
+                                  <button
+                                    type="button"
+                                    onClick={() => handleReissueTokens(ord.id)}
+                                    className="font-semibold text-[#D4AF37] hover:underline cursor-pointer"
+                                  >
+                                    تجديد وإرسال رابط التحميل
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleRevokeTokens(ord.id)}
+                                    className="font-semibold text-[#F5A894] hover:underline cursor-pointer"
+                                  >
+                                    إلغاء الروابط النشطة
+                                  </button>
+                                </div>
+                              )}
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    );
+                  })()}
                 </div>
 
                 {/* Discount Coupons */}
@@ -1302,11 +1641,121 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onExitAdmin, onStorefron
               </div>
             )}
 
-            {/* TAB 4: SETTINGS, CURRENCIES & FAQS */}
+            {/* TAB 4: BANK ACCOUNT, SETTINGS, CURRENCIES & FAQS */}
             {tab === 'settings' && settingsForm && (
               <div className="space-y-8">
-                <form onSubmit={handleSaveSettings} className="glass-card rounded-2xl p-6 space-y-5">
-                  <h2 className="font-amiri text-2xl font-bold text-[#F5F0E6]">
+                <form onSubmit={handleSaveSettings} className="glass-card rounded-2xl p-6 space-y-6">
+                  {/* Bank Account Details Section */}
+                  <div className="space-y-4 border-b border-[#F5F0E6]/10 pb-6">
+                    <div className="flex items-center gap-2">
+                      <Building2 className="h-5 w-5 text-[#D4AF37]" />
+                      <h2 className="font-amiri text-2xl font-bold text-[#F5F0E6]">
+                        بيانات الحساب البنكي للتحويل المباشر
+                      </h2>
+                    </div>
+                    <p className="text-xs text-[#B8B0A0]">
+                      تُعرض هذه البيانات مباشرة للعميل عند إنشاء الطلب وفي صفحة تتبع الطلب، ويمكنك تعديلها في أي وقت دون تعديل الكود.
+                    </p>
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-sm">
+                      <div>
+                        <label htmlFor="bank-name" className="block text-xs font-semibold mb-1">
+                          اسم البنك *
+                        </label>
+                        <input
+                          id="bank-name"
+                          required
+                          value={settingsForm.bankAccount.bankName}
+                          onChange={(e) =>
+                            setSettingsForm({
+                              ...settingsForm,
+                              bankAccount: { ...settingsForm.bankAccount, bankName: e.target.value },
+                            })
+                          }
+                          className="w-full rounded-lg bg-[#0D0F12] border border-[#F5F0E6]/15 px-3 py-2"
+                        />
+                      </div>
+                      <div>
+                        <label htmlFor="bank-holder" className="block text-xs font-semibold mb-1">
+                          اسم صاحب الحساب / المستفيد *
+                        </label>
+                        <input
+                          id="bank-holder"
+                          required
+                          value={settingsForm.bankAccount.accountHolder}
+                          onChange={(e) =>
+                            setSettingsForm({
+                              ...settingsForm,
+                              bankAccount: {
+                                ...settingsForm.bankAccount,
+                                accountHolder: e.target.value,
+                              },
+                            })
+                          }
+                          className="w-full rounded-lg bg-[#0D0F12] border border-[#F5F0E6]/15 px-3 py-2"
+                        />
+                      </div>
+                      <div>
+                        <label htmlFor="bank-iban" className="block text-xs font-semibold mb-1">
+                          رقم الآيبان (IBAN) *
+                        </label>
+                        <input
+                          id="bank-iban"
+                          required
+                          dir="ltr"
+                          value={settingsForm.bankAccount.iban}
+                          onChange={(e) =>
+                            setSettingsForm({
+                              ...settingsForm,
+                              bankAccount: { ...settingsForm.bankAccount, iban: e.target.value },
+                            })
+                          }
+                          className="w-full rounded-lg bg-[#0D0F12] border border-[#F5F0E6]/15 px-3 py-2 text-left font-montserrat"
+                        />
+                      </div>
+                      <div>
+                        <label htmlFor="bank-account-number" className="block text-xs font-semibold mb-1">
+                          رقم الحساب البنكي (اختياري)
+                        </label>
+                        <input
+                          id="bank-account-number"
+                          dir="ltr"
+                          value={settingsForm.bankAccount.accountNumber}
+                          onChange={(e) =>
+                            setSettingsForm({
+                              ...settingsForm,
+                              bankAccount: {
+                                ...settingsForm.bankAccount,
+                                accountNumber: e.target.value,
+                              },
+                            })
+                          }
+                          className="w-full rounded-lg bg-[#0D0F12] border border-[#F5F0E6]/15 px-3 py-2 text-left font-montserrat"
+                        />
+                      </div>
+                      <div className="md:col-span-2">
+                        <label htmlFor="bank-notes" className="block text-xs font-semibold mb-1">
+                          تعليمات وملاحظات التحويل للعميل
+                        </label>
+                        <textarea
+                          id="bank-notes"
+                          rows={2}
+                          value={settingsForm.bankAccount.transferNotes}
+                          onChange={(e) =>
+                            setSettingsForm({
+                              ...settingsForm,
+                              bankAccount: {
+                                ...settingsForm.bankAccount,
+                                transferNotes: e.target.value,
+                              },
+                            })
+                          }
+                          className="w-full rounded-lg bg-[#0D0F12] border border-[#F5F0E6]/15 px-3 py-2 text-sm"
+                        />
+                      </div>
+                    </div>
+                  </div>
+
+                  <h2 className="font-amiri text-xl font-bold text-[#F5F0E6]">
                     إعدادات المتجر والعملات وسياسة التحميل
                   </h2>
 
@@ -1493,6 +1942,80 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onExitAdmin, onStorefron
           </>
         )}
       </main>
+
+      {/* Receipt Preview Lightbox Modal (Authenticated Blob Stream) */}
+      {previewReceipt && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="receipt-preview-title"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/85 backdrop-blur-md p-4"
+        >
+          <div className="glass-card relative w-full max-w-2xl rounded-2xl border border-[#D4AF37]/30 p-5 sm:p-6 space-y-4 max-h-[92vh] overflow-y-auto">
+            <div className="flex items-start justify-between gap-4 border-b border-[#F5F0E6]/10 pb-3">
+              <div>
+                <h3 id="receipt-preview-title" className="font-amiri text-2xl font-bold text-[#F5F0E6]">
+                  معاينة إيصال التحويل البنكي
+                </h3>
+                <p className="text-xs text-[#B8B0A0] mt-0.5">
+                  الطلب <bdi dir="ltr" className="font-montserrat text-[#D4AF37]">{previewReceipt.order.invoiceNumber}</bdi> ·{' '}
+                  {previewReceipt.order.customerName} ·{' '}
+                  <strong className="font-montserrat text-[#F5F0E6]">{previewReceipt.order.totalSar} ر.س</strong>
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={closeReceiptPreview}
+                aria-label="إغلاق معاينة الإيصال"
+                className="inline-flex h-9 w-9 items-center justify-center rounded-lg border border-[#F5F0E6]/15 text-[#B8B0A0] hover:text-[#F5F0E6] cursor-pointer"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="rounded-xl bg-[#0D0F12] border border-[#F5F0E6]/10 p-3 flex items-center justify-center min-h-[260px]">
+              {previewReceipt.mimeType === 'application/pdf' ? (
+                <iframe
+                  title="معاينة إيصال PDF"
+                  src={previewReceipt.objectUrl}
+                  className="w-full h-[60vh] rounded-lg bg-white"
+                />
+              ) : (
+                <img
+                  src={previewReceipt.objectUrl}
+                  alt={`إيصال التحويل للطلب ${previewReceipt.order.invoiceNumber}`}
+                  className="max-h-[60vh] max-w-full rounded-lg object-contain"
+                />
+              )}
+            </div>
+
+            {previewReceipt.order.receiptNote && (
+              <p className="text-xs text-[#B8B0A0]">
+                <strong className="text-[#F5F0E6]">ملاحظة العميل: </strong>
+                {previewReceipt.order.receiptNote}
+              </p>
+            )}
+
+            <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-[#F5F0E6]/10">
+              <a
+                href={previewReceipt.objectUrl}
+                download={previewReceipt.order.receiptOriginalName || `receipt-${previewReceipt.order.invoiceNumber}`}
+                className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#D4AF37] hover:underline"
+              >
+                <Download className="h-3.5 w-3.5" />
+                تنزيل نسخة من الإيصال
+              </a>
+              <button
+                type="button"
+                onClick={closeReceiptPreview}
+                className="rounded-lg border border-[#F5F0E6]/20 px-4 py-2 text-xs font-semibold text-[#F5F0E6] hover:border-[#D4AF37]/50 cursor-pointer"
+              >
+                إغلاق المعاينة
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

@@ -2,6 +2,7 @@ import Database from 'better-sqlite3';
 import fs from 'fs';
 import path from 'path';
 import type {
+  BankAccountSettings,
   Book,
   BookChapter,
   BookFeature,
@@ -15,10 +16,12 @@ import { DEFAULT_CURRENCIES } from '../src/utils/pricing';
 
 export const DATA_DIR = path.resolve(process.cwd(), 'data');
 export const PRIVATE_BOOKS_DIR = path.resolve(process.cwd(), 'storage', 'private_books');
+export const PRIVATE_RECEIPTS_DIR = path.resolve(process.cwd(), 'storage', 'private_receipts');
 export const COVERS_DIR = path.resolve(process.cwd(), 'storage', 'covers');
 
 fs.mkdirSync(DATA_DIR, { recursive: true });
 fs.mkdirSync(PRIVATE_BOOKS_DIR, { recursive: true });
+fs.mkdirSync(PRIVATE_RECEIPTS_DIR, { recursive: true });
 fs.mkdirSync(COVERS_DIR, { recursive: true });
 
 export const db = new Database(path.join(DATA_DIR, 'matepage.db'));
@@ -38,7 +41,7 @@ db.exec(`
     compare_at_price_sar REAL,
     pages_count INTEGER NOT NULL DEFAULT 334,
     language TEXT NOT NULL DEFAULT 'العربية',
-    edition TEXT NOT NULL DEFAULT 'طبعة رقمية منقّحة',
+    edition TEXT NOT NULL DEFAULT 'الإصدار الرقمي الفاخر',
     featured INTEGER NOT NULL DEFAULT 0,
     active INTEGER NOT NULL DEFAULT 1,
     cover_filename TEXT,
@@ -98,12 +101,15 @@ db.exec(`
     discount_currency REAL NOT NULL DEFAULT 0,
     total_currency REAL NOT NULL,
     coupon_code TEXT,
-    status TEXT NOT NULL CHECK(status IN ('pending_payment', 'paid', 'failed', 'refunded')) DEFAULT 'pending_payment',
-    payment_provider TEXT NOT NULL DEFAULT 'unconfigured',
-    provider_session_id TEXT,
-    provider_payment_id TEXT,
-    payment_url TEXT,
-    payment_notice TEXT,
+    status TEXT NOT NULL CHECK(status IN ('awaiting_transfer', 'receipt_submitted', 'paid', 'rejected', 'refunded')) DEFAULT 'awaiting_transfer',
+    payment_provider TEXT NOT NULL DEFAULT 'bank_transfer',
+    receipt_filename TEXT,
+    receipt_original_name TEXT,
+    receipt_mime_type TEXT,
+    receipt_uploaded_at TEXT,
+    receipt_note TEXT,
+    rejection_reason TEXT,
+    verification_reference TEXT,
     email_status TEXT NOT NULL DEFAULT 'pending',
     resend_count INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL DEFAULT (datetime('now')),
@@ -160,6 +166,81 @@ db.exec(`
   );
 `);
 
+// Safe migration if an older orders table existed from an earlier run
+function migrateLegacyOrdersTableIfNeeded() {
+  const cols = db.prepare('PRAGMA table_info(orders)').all() as Array<{ name: string }>;
+  const colNames = new Set(cols.map((c) => c.name));
+  if (!colNames.has('receipt_filename')) {
+    db.pragma('foreign_keys = OFF');
+    db.transaction(() => {
+      db.exec(`
+        CREATE TABLE orders_v2 (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          invoice_number TEXT NOT NULL UNIQUE,
+          customer_name TEXT NOT NULL,
+          customer_email TEXT NOT NULL,
+          customer_phone TEXT NOT NULL DEFAULT '',
+          currency TEXT NOT NULL CHECK(currency IN ('SAR', 'USD', 'AED')),
+          subtotal_sar REAL NOT NULL,
+          discount_sar REAL NOT NULL DEFAULT 0,
+          total_sar REAL NOT NULL,
+          subtotal_currency REAL NOT NULL,
+          discount_currency REAL NOT NULL DEFAULT 0,
+          total_currency REAL NOT NULL,
+          coupon_code TEXT,
+          status TEXT NOT NULL CHECK(status IN ('awaiting_transfer', 'receipt_submitted', 'paid', 'rejected', 'refunded')) DEFAULT 'awaiting_transfer',
+          payment_provider TEXT NOT NULL DEFAULT 'bank_transfer',
+          receipt_filename TEXT,
+          receipt_original_name TEXT,
+          receipt_mime_type TEXT,
+          receipt_uploaded_at TEXT,
+          receipt_note TEXT,
+          rejection_reason TEXT,
+          verification_reference TEXT,
+          email_status TEXT NOT NULL DEFAULT 'pending',
+          resend_count INTEGER NOT NULL DEFAULT 0,
+          created_at TEXT NOT NULL DEFAULT (datetime('now')),
+          paid_at TEXT
+        );
+
+        INSERT INTO orders_v2 (
+          id, invoice_number, customer_name, customer_email, customer_phone, currency,
+          subtotal_sar, discount_sar, total_sar, subtotal_currency, discount_currency, total_currency,
+          coupon_code, status, payment_provider, verification_reference, email_status, resend_count, created_at, paid_at
+        )
+        SELECT
+          id, invoice_number, customer_name, customer_email, customer_phone, currency,
+          subtotal_sar, discount_sar, total_sar, subtotal_currency, discount_currency, total_currency,
+          coupon_code,
+          CASE
+            WHEN status = 'pending_payment' THEN 'awaiting_transfer'
+            WHEN status = 'failed' THEN 'rejected'
+            ELSE status
+          END,
+          'bank_transfer',
+          provider_payment_id,
+          email_status, resend_count, created_at, paid_at
+        FROM orders;
+
+        DROP TABLE orders;
+        ALTER TABLE orders_v2 RENAME TO orders;
+      `);
+    })();
+    db.pragma('foreign_keys = ON');
+  }
+}
+
+migrateLegacyOrdersTableIfNeeded();
+
+export const DEFAULT_BANK_ACCOUNT: BankAccountSettings = {
+  bankName: 'مصرف الراجحي (يُحدّث من لوحة الإدارة)',
+  accountHolder: 'مؤسسة ميت بيج للكتب الرقمية — MATE PAGE',
+  iban: 'SA00 0000 0000 0000 0000 0000',
+  accountNumber: '000000000000000',
+  transferNotes:
+    'يرجى تحويل المبلغ المطلوب بالضبط وكتابة رقم الطلب في ملاحظات التحويل، ثم رفع صورة واضحة لإيصال التحويل لمراجعته واعتماد طلبك.',
+};
+
 export const DEFAULT_SETTINGS: StoreSettings = {
   storeName: 'MATE PAGE | ميت بيج',
   contactEmail: 'support@matepage.com',
@@ -169,6 +250,7 @@ export const DEFAULT_SETTINGS: StoreSettings = {
   downloadLinkExpiryHours: 72,
   maxDownloadsPerToken: 5,
   maxResendsPerOrder: 3,
+  bankAccount: DEFAULT_BANK_ACCOUNT,
   currencies: DEFAULT_CURRENCIES,
 };
 
@@ -248,7 +330,7 @@ function seedInitialData() {
       85,
       334,
       'العربية',
-      'الإصدار الرقمي الفاخر · PDF & EPUB',
+      'الإصدار الرقمي الفاخر',
       1,
       1,
       JSON.stringify(initialFeatures),
@@ -261,13 +343,13 @@ function seedInitialData() {
     const insertFaq = db.prepare('INSERT INTO faqs (question, answer, sort_order) VALUES (?, ?, ?)');
     const defaultFaqs: Array<[string, string, number]> = [
       [
-        'كيف أستلم الكتاب الإلكتروني بعد إتمام الدفع؟',
-        'بمجرد تأكيد عملية الدفع من بوابة الدفع المعتمدة، تصلك رسالة تأكيد فورية على بريدك الإلكتروني وتُفتح لك روابط تحميل آمنة ومؤقتة للكتاب بصيغتي PDF وEPUB مباشرة من صفحة حالة الطلب.',
+        'كيف تتم عملية الشراء والدفع في متجر MATE PAGE؟',
+        'بعد إنشاء الطلب تظهر لك بيانات الحساب البنكي والمبلغ ورقم الطلب الفريد. قم بالتحويل البنكي ثم ارفع صورة إيصال التحويل من صفحة الطلب أو عبر صفحة «تتبع الطلب»، وبعد تحقق الإدارة من وصول المبلغ فعليًا يُعتمد طلبك ويُرسل لك رابط التحميل الآمن.',
         1,
       ],
       [
-        'ما وسائل الدفع المتاحة وهل بيانات بطاقتي آمنة؟',
-        'ندعم مدى وVisa وMastercard وApple Pay عبر صفحة الدفع الآمنة والمشفّرة لدى مزوّد الدفع المعتمد. لا يطلب متجر MATE PAGE ولا يخزّن أي بيانات بطاقة بنكية أو رمز أمان CVV داخل الموقع إطلاقًا.',
+        'متى أحصل على رابط تحميل الكتاب الإلكتروني؟',
+        'لا يُعتبر الطلب مدفوعًا بمجرد رفع صورة الإيصال؛ بل تراجع الإدارة الحوالة وتتأكد من وصول المبلغ إلى الحساب البنكي، وفور اعتماد الدفع تُفعّل لك روابط تحميل مؤقتة وآمنة بصيغتي PDF وEPUB وتُرسل إلى بريدك الإلكتروني.',
         2,
       ],
       [
@@ -277,13 +359,21 @@ function seedInitialData() {
       ],
       [
         'ماذا لو انتهت صلاحية رابط التحميل أو أردت تنزيل الكتاب على جهاز آخر؟',
-        'يمكنك الدخول إلى صفحة «تتبع الطلب وإعادة التحميل» وإدخال رقم الفاتورة وبريدك الإلكتروني لإصدار رابط تحميل مؤقت جديد وإعادة إرساله إلى بريدك وفق سياسة المتجر.',
+        'يمكنك الدخول إلى صفحة «تتبع الطلب وإعادة التحميل» وإدخال رقم الطلب وبريدك الإلكتروني لإصدار رابط تحميل مؤقت جديد وإعادة إرساله إلى بريدك وفق سياسة المتجر.',
         4,
       ],
     ];
     for (const [q, a, order] of defaultFaqs) {
       insertFaq.run(q, a, order);
     }
+  } else {
+    // Update legacy FAQ wording if it still mentions card gateways
+    db.prepare(
+      `UPDATE faqs
+       SET question = 'كيف تتم عملية الشراء والدفع في متجر MATE PAGE؟',
+           answer = 'الدفع المعتمد حاليًا هو التحويل البنكي اليدوي المباشر. بعد إنشاء طلبك تظهر لك بيانات الحساب البنكي والمبلغ ورقم الطلب الفريد، ثم ترفع صورة إيصال التحويل ليقوم مدير المتجر بالتحقق من وصول المبلغ فعليًا وإرسال رابط التحميل الآمن.'
+       WHERE answer LIKE '%Visa%' OR answer LIKE '%مدى%' OR answer LIKE '%Moyasar%' OR answer LIKE '%Stripe%'`
+    ).run();
   }
 
   const existingSettings = db
@@ -316,6 +406,10 @@ export function getStoreSettings(): StoreSettings {
     return {
       ...DEFAULT_SETTINGS,
       ...parsed,
+      bankAccount: {
+        ...DEFAULT_BANK_ACCOUNT,
+        ...(parsed.bankAccount || {}),
+      },
       currencies: {
         ...DEFAULT_CURRENCIES,
         ...(parsed.currencies || {}),
